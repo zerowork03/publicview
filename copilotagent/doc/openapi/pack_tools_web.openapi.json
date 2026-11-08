@@ -1,0 +1,207 @@
+{
+  "swagger": "2.0",
+  "info": {
+    "title": "file_pack Web Tools",
+    "description": "file_pack Web 版 (source/pack_tools_web/app.py) が公開するローカル API。Power Platform / Copilot Studio のカスタムコネクタとしてインポートし、エージェントのスキル（アクション）として登録するための定義。既定では http://127.0.0.1:<port> のみで待ち受けるため、クラウドの Copilot Studio から直接は呼べない。doc/copilot_studio_skill.md の『到達性』の節を参照し、オンプレミス データ ゲートウェイ経由で登録すること。",
+    "version": "1.0.0"
+  },
+  "host": "127.0.0.1:8060",
+  "basePath": "/",
+  "schemes": ["http"],
+  "consumes": ["application/json"],
+  "produces": ["application/json"],
+  "paths": {
+    "/api/state": {
+      "post": {
+        "operationId": "GetState",
+        "summary": "設定・ツールの有無(java/javap/cfr)・PC のドライブ一覧(roots)・出力先を取得する",
+        "description": "注意: roots にはローカル PC のドライブ文字列が含まれる。社外/他テナントに公開する接続では無効化・マスクを検討すること。",
+        "parameters": [{ "in": "body", "name": "body", "schema": { "type": "object" } }],
+        "responses": { "200": { "description": "OK", "schema": { "$ref": "#/definitions/State" } } }
+      }
+    },
+    "/api/settings": {
+      "post": {
+        "operationId": "SaveSettings",
+        "summary": "JDK パスや最後に使ったフォルダなどの設定を保存する",
+        "parameters": [{ "in": "body", "name": "body", "schema": { "$ref": "#/definitions/SettingsInput" } }],
+        "responses": { "200": { "description": "OK", "schema": { "$ref": "#/definitions/Settings" } } }
+      }
+    },
+    "/api/fs/roots": {
+      "post": {
+        "operationId": "ListRoots",
+        "summary": "選択可能なドライブ／ホームフォルダの一覧を返す",
+        "description": "ローカル PC のファイルシステム情報を返す。社内オンプレミス利用のみを想定。",
+        "parameters": [{ "in": "body", "name": "body", "schema": { "type": "object" } }],
+        "responses": { "200": { "description": "OK", "schema": { "type": "object", "properties": { "roots": { "type": "array", "items": { "$ref": "#/definitions/Root" } } } } } }
+      }
+    },
+    "/api/fs/list": {
+      "post": {
+        "operationId": "ListDirectory",
+        "summary": "指定フォルダ直下のサブフォルダ・ファイル一覧を返す（サーバー側パスピッカー）",
+        "description": "セキュリティ上重要: 呼び出し元がサーバー上の任意パスを閲覧できる。公開範囲を限定すること。",
+        "parameters": [{ "in": "body", "name": "body", "schema": { "$ref": "#/definitions/PathQuery" } }],
+        "responses": { "200": { "description": "OK", "schema": { "$ref": "#/definitions/DirListing" } } }
+      }
+    },
+    "/api/fs/expand": {
+      "post": {
+        "operationId": "ExpandDirectory",
+        "summary": "指定フォルダ配下を再帰的に探索し、拡張子に合うファイルの絶対パス一覧を返す",
+        "parameters": [{ "in": "body", "name": "body", "schema": { "$ref": "#/definitions/PathQuery" } }],
+        "responses": { "200": { "description": "OK", "schema": { "$ref": "#/definitions/ExpandResult" } } }
+      }
+    },
+    "/api/list/start": {
+      "post": {
+        "operationId": "StartListJava",
+        "summary": "「一覧」: フォルダ配下の .java を走査し symbols_*.csv を作るジョブを開始する",
+        "parameters": [{ "in": "body", "name": "body", "schema": { "$ref": "#/definitions/ListInput" } }],
+        "responses": { "200": { "description": "ジョブ ID", "schema": { "$ref": "#/definitions/JobHandle" } } }
+      }
+    },
+    "/api/pack/start": {
+      "post": {
+        "operationId": "StartPack",
+        "summary": "「まとめる」: 選んだファイルを目次つき Markdown (.md) にまとめるジョブを開始する",
+        "parameters": [{ "in": "body", "name": "body", "schema": { "$ref": "#/definitions/PackInput" } }],
+        "responses": { "200": { "description": "ジョブ ID", "schema": { "$ref": "#/definitions/JobHandle" } } }
+      }
+    },
+    "/api/decompile/start": {
+      "post": {
+        "operationId": "StartDecompile",
+        "summary": "「ソースに戻す」: .class / .jar を CFR で .java に逆コンパイルするジョブを開始する",
+        "description": "権利のあるコードにのみ使用すること（元ツールの README.txt の注意事項を参照）。",
+        "parameters": [{ "in": "body", "name": "body", "schema": { "$ref": "#/definitions/DecompileInput" } }],
+        "responses": { "200": { "description": "ジョブ ID", "schema": { "$ref": "#/definitions/JobHandle" } } }
+      }
+    },
+    "/api/trace/classes": {
+      "post": {
+        "operationId": "ListTraceClasses",
+        "summary": "「呼び出しをたどる」の起点候補: ビルド出力に含まれる自前クラス名の一覧を返す",
+        "parameters": [{ "in": "body", "name": "body", "schema": { "$ref": "#/definitions/TraceClassesInput" } }],
+        "responses": { "200": { "description": "ジョブ ID", "schema": { "$ref": "#/definitions/JobHandle" } } }
+      }
+    },
+    "/api/trace/start": {
+      "post": {
+        "operationId": "StartTrace",
+        "summary": "「呼び出しをたどる」: 起点クラスから N 段たどり、関係する .java の一覧 (trace.csv 等) を作るジョブを開始する",
+        "parameters": [{ "in": "body", "name": "body", "schema": { "$ref": "#/definitions/TraceInput" } }],
+        "responses": { "200": { "description": "ジョブ ID", "schema": { "$ref": "#/definitions/JobHandle" } } }
+      }
+    },
+    "/api/job/{id}": {
+      "post": {
+        "operationId": "GetJobStatus",
+        "summary": "ジョブの進捗ログ・結果・出力ファイル一覧を取得する（ポーリング用）",
+        "parameters": [
+          { "in": "path", "name": "id", "required": true, "type": "string" },
+          { "in": "body", "name": "body", "schema": { "type": "object", "properties": { "since": { "type": "integer", "description": "この行番号より後のログだけ返す" } } } }
+        ],
+        "responses": { "200": { "description": "OK", "schema": { "$ref": "#/definitions/JobSnapshot" } } }
+      }
+    },
+    "/api/open_output": {
+      "post": {
+        "operationId": "OpenOutputFolder",
+        "summary": "ジョブの出力フォルダを Windows エクスプローラーで開く（Windows のサーバーのみ有効）",
+        "parameters": [{ "in": "body", "name": "body", "schema": { "type": "object", "properties": { "job": { "type": "string" } }, "required": ["job"] } }],
+        "responses": { "200": { "description": "OK", "schema": { "type": "object", "properties": { "opened": { "type": "boolean" } } } } }
+      }
+    }
+  },
+  "definitions": {
+    "Root": { "type": "object", "properties": { "name": { "type": "string" }, "path": { "type": "string" } } },
+    "Settings": { "type": "object", "properties": { "jdk_path": { "type": "string" }, "last": { "type": "object", "additionalProperties": { "type": "string" } } } },
+    "SettingsInput": { "type": "object", "properties": { "jdk_path": { "type": "string" }, "last": { "type": "object", "additionalProperties": { "type": "string" } } } },
+    "State": {
+      "type": "object",
+      "properties": {
+        "settings": { "$ref": "#/definitions/Settings" },
+        "java": { "type": "string", "description": "java 実行ファイルのパス（見つからなければ空）" },
+        "javap": { "type": "string", "description": "javap 実行ファイルのパス（見つからなければ空）" },
+        "cfr": { "type": "boolean", "description": "lib/cfr.jar が存在するか" },
+        "win": { "type": "boolean" },
+        "sep": { "type": "string" },
+        "roots": { "type": "array", "items": { "$ref": "#/definitions/Root" } },
+        "output": { "type": "string" }
+      }
+    },
+    "PathQuery": {
+      "type": "object",
+      "required": ["path"],
+      "properties": {
+        "path": { "type": "string", "description": "絶対パス（前後の \" は自動で除去される）" },
+        "exts": { "type": "array", "items": { "type": "string" }, "description": "拡張子フィルタ 例: [\".java\"]" }
+      }
+    },
+    "DirListing": {
+      "type": "object",
+      "properties": {
+        "path": { "type": "string" },
+        "parent": { "type": "string" },
+        "dirs": { "type": "array", "items": { "type": "string" } },
+        "files": { "type": "array", "items": { "type": "object", "properties": { "name": { "type": "string" }, "size": { "type": "integer" } } } },
+        "truncated": { "type": "boolean" }
+      }
+    },
+    "ExpandResult": {
+      "type": "object",
+      "properties": { "files": { "type": "array", "items": { "type": "string" } }, "truncated": { "type": "boolean" }, "total": { "type": "integer" } }
+    },
+    "ListInput": {
+      "type": "object",
+      "required": ["root"],
+      "properties": { "root": { "type": "string", "description": "走査するフォルダの絶対パス" }, "include_test": { "type": "boolean", "description": "test フォルダを含めるか（既定 false）" } }
+    },
+    "PackInput": {
+      "type": "object",
+      "properties": {
+        "files": { "type": "array", "items": { "type": "string" }, "description": "まとめる対象ファイルの絶対パス一覧" },
+        "root": { "type": "string", "description": "相対パス表示の基準フォルダ。空なら共通の親フォルダ" },
+        "max_kb": { "type": "integer", "description": "分割する上限 KB。0 = 分割しない" },
+        "into_job": { "type": "string", "description": "trace 等の既存ジョブの出力フォルダに追記する場合のジョブ ID" }
+      }
+    },
+    "DecompileInput": {
+      "type": "object",
+      "required": ["targets"],
+      "properties": { "targets": { "type": "array", "items": { "type": "string" }, "description": ".class / .jar の絶対パス一覧" } }
+    },
+    "TraceClassesInput": {
+      "type": "object",
+      "required": ["build"],
+      "properties": { "build": { "type": "array", "items": { "type": "string" }, "description": "ビルド出力 (classes フォルダ or jar) の絶対パス一覧" } }
+    },
+    "TraceInput": {
+      "type": "object",
+      "required": ["build", "src", "start"],
+      "properties": {
+        "build": { "type": "array", "items": { "type": "string" }, "description": "ビルド出力 (classes フォルダ or jar) の絶対パス一覧" },
+        "src": { "type": "string", "description": "ソースフォルダの絶対パス" },
+        "start": { "type": "string", "description": "起点クラス（FQN・単純名・.class のパスのいずれか）" },
+        "depth": { "type": "integer", "description": "たどる段数。既定 3、0 = 無制限" },
+        "prefix": { "type": "string", "description": "自前クラスとみなすパッケージ接頭辞（カンマ/空白区切り、空なら自動）" }
+      }
+    },
+    "JobHandle": { "type": "object", "properties": { "job": { "type": "string", "description": "ジョブ ID。/api/job/{id} でポーリングする" } } },
+    "JobSnapshot": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "tool": { "type": "string" },
+        "status": { "type": "string", "enum": ["running", "done", "error"] },
+        "log": { "type": "array", "items": { "type": "string" } },
+        "total": { "type": "integer" },
+        "result": { "type": "object", "description": "status=done のときの結果（summary, files[{name,url,size}], extra など）" },
+        "error": { "type": "string" },
+        "dir": { "type": "string", "description": "出力フォルダの絶対パス" }
+      }
+    }
+  }
+}

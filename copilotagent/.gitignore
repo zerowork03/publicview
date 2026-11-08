@@ -1,0 +1,12 @@
+jdk8/
+jdk8_tmp/
+.venv/
+python*/
+__pycache__/
+*.pyc
+output/
+source/**/results/
+source/websphere-java/
+source/websphere_test/dependencies/
+source/pack_tools_web/settings.json
+source/pack_tools_web/start_embedded.bat

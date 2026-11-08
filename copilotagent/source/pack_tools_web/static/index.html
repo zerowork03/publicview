@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>file_pack</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header>
+  <h1>file_pack</h1>
+  <div class="jdk">
+    <label>JDK パス（空 = 自動で探す）</label>
+    <input id="jdk" type="text" placeholder="例: C:\Program Files\Java\jdk1.8.0_301">
+    <button id="jdk-save">保存</button>
+    <span id="jdk-info" class="muted"></span>
+  </div>
+</header>
+
+<nav class="tabs">
+  <button data-tab="list" class="on">1. 一覧</button>
+  <button data-tab="pack">2. まとめる</button>
+  <button data-tab="dec">3. ソースに戻す</button>
+  <button data-tab="trace">4. 呼び出しをたどる</button>
+</nav>
+
+<main>
+  <section id="tab-list" class="tab on">
+    <p class="muted">フォルダ内の .java から、パッケージ・クラス・メソッドの一覧 CSV（symbols_….csv）を作ります。</p>
+    <div class="row"><label>Java プロジェクトのフォルダ</label>
+      <div class="pf" data-key="list.root" data-kind="dir"></div></div>
+    <div class="row"><label><input type="checkbox" id="list-test"> test フォルダの .java も含める</label></div>
+    <div class="row"><button class="primary" id="list-run">一覧を作る</button></div>
+    <div class="result" id="res-list"></div>
+  </section>
+
+  <section id="tab-pack" class="tab">
+    <p class="muted">選んだファイルを、目次つきの Markdown（.md）にまとめます。</p>
+    <div class="row"><label>まとめるファイル（1 行 1 パス。この順に並べます。追加分は名前順で末尾に足します）</label>
+      <div class="pf" data-key="pack.files" data-kind="files" data-sort="1"
+           data-exts=".java,.cs,.py,.js,.ts,.html,.css,.xml,.json,.md,.txt,.sql,.properties,.yml,.yaml,.jsp,.sh,.bat,.ps1"></div></div>
+    <div class="row"><label>1 ファイルの上限（KB。0 = 分割しない）</label><input id="pack-kb" type="number" min="0" max="51200" step="50" value="0"></div>
+    <div class="row"><label>ルート（相対パス表示の基準。空 = 全ファイルの共通の親フォルダ）</label>
+      <div class="pf" data-key="pack.root" data-kind="dir"></div></div>
+    <div class="row"><button class="primary" id="pack-run">.md にまとめる</button></div>
+    <div class="result" id="res-pack"></div>
+  </section>
+
+  <section id="tab-dec" class="tab">
+    <p class="muted">.class / .jar を CFR で Java ソースに戻します（java が必要。Java 6 のクラスも JDK8 の java で戻せます）。権利のあるコードだけに使ってください。</p>
+    <div class="row"><label>戻す .class / .jar（1 行 1 パス）</label>
+      <div class="pf" data-key="dec.targets" data-kind="files" data-sort="1" data-exts=".class,.jar"></div></div>
+    <div class="row"><button class="primary" id="dec-run">ソースに戻す</button></div>
+    <div class="result" id="res-dec"></div>
+  </section>
+
+  <section id="tab-trace" class="tab">
+    <p class="muted">起点クラスから呼んでいる自前クラスを N 段たどり、対応する .java の一覧を作ります（javap が必要＝JDK。JRE では動きません）。</p>
+    <div class="row"><label>ビルド出力（classes フォルダ、または .jar を複数。1 行 1 パス）</label>
+      <div class="pf" data-key="trace.build" data-kind="mixed" data-exts=".jar,.class"></div></div>
+    <div class="row"><label>ソースのルートフォルダ（.java がある場所）</label>
+      <div class="pf" data-key="trace.src" data-kind="dir"></div></div>
+    <div class="row"><label>起点クラス（一覧から選ぶか、FQN・単純名・.class のパスを直接入力）</label>
+      <div class="inline"><button id="trace-classes">クラス一覧を読む</button>
+        <input id="trace-filter" type="text" placeholder="絞り込み（クラス名の一部）"></div>
+      <select id="trace-list" size="8"></select>
+      <div class="muted" id="trace-count"></div>
+      <input id="trace-start" type="text" placeholder="com.example.app.Main"></div>
+    <div class="row inline"><label>たどる段数（0 = 無制限）</label><input id="trace-depth" type="number" min="0" max="99" value="3">
+      <label>自前コードのパッケージ接頭辞（空 = 入力にある全クラス。カンマ区切り）</label><input id="trace-prefix" type="text"></div>
+    <div class="row"><button class="primary" id="trace-run">たどる</button></div>
+    <div class="result" id="res-trace"></div>
+    <div class="result" id="res-classes"></div>
+  </section>
+</main>
+
+<dialog id="picker">
+  <div class="pk-top">
+    <select id="pk-drive" title="ドライブ"></select>
+    <button id="pk-up">↑ 上へ</button>
+    <input id="pk-path" type="text">
+    <button id="pk-go">移動</button>
+  </div>
+  <div class="pk-top"><label>拡張子（カンマ区切り。空 = すべて）</label><input id="pk-exts" type="text"></div>
+  <div id="pk-msg" class="err"></div>
+  <div class="pk-body">
+    <ul id="pk-dirs" class="pk-list"></ul>
+    <ul id="pk-files" class="pk-list"></ul>
+  </div>
+  <div class="pk-bottom">
+    <button id="pk-choose">このフォルダを選ぶ</button>
+    <button id="pk-all">フォルダ内を全選択</button>
+    <button id="pk-recurse">配下の該当ファイルを再帰追加</button>
+    <button id="pk-add" class="primary">選んだファイルを追加</button>
+    <button id="pk-close">閉じる</button>
+  </div>
+</dialog>
+<script src="/static/app.js"></script>
+</body>
+</html>
