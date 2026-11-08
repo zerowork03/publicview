@@ -1,10 +1,24 @@
 param(
     [string]$SourceRoot = '',
-    [string]$OutputFolder = ''
+    [string]$OutputFolder = '',
+    [string]$PythonExe = '',
+    [string]$JdkPath = ''
 )
 $ErrorActionPreference = 'Stop'
 try {
     $projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+    if (-not (Test-Path -LiteralPath $PythonExe -PathType Leaf)) {
+        throw 'Python not found. Edit PYTHON_PATH in list_java.bat to the full path of python.exe.'
+    }
+    $PythonExe = (Resolve-Path -LiteralPath $PythonExe).Path
+    if (-not $JdkPath -or
+        -not (Test-Path -LiteralPath (Join-Path $JdkPath 'bin\java.exe') -PathType Leaf) -or
+        -not (Test-Path -LiteralPath (Join-Path $JdkPath 'bin\javac.exe') -PathType Leaf)) {
+        throw 'JDK not found. Edit JDK_PATH in list_java.bat to the JDK folder containing bin\java.exe and bin\javac.exe.'
+    }
+    $JdkPath = (Resolve-Path -LiteralPath $JdkPath).Path
+    & $PythonExe -c 'import sys;sys.exit(0 if sys.version_info >= (3,10) else 1)'
+    if ($LASTEXITCODE -ne 0) { throw 'Python 3.10 or later is required.' }
     if ([string]::IsNullOrWhiteSpace($SourceRoot)) {
         $SourceRoot = Read-Host 'Java source folder (paste path)'
     }
@@ -18,37 +32,12 @@ try {
     }
     $OutputFolder = [IO.Path]::GetFullPath($OutputFolder.Trim().Trim('"'))
 
-    # Validate each interpreter, avoiding the Windows Store alias for python.exe.
-    $candidates = @()
-    if ($env:PYTHON_EXE) { $candidates += @{ Exe = $env:PYTHON_EXE; Args = @() } }
-    $localPython = Join-Path $projectRoot '.venv\Scripts\python.exe'
-    if (Test-Path -LiteralPath $localPython) { $candidates += @{ Exe = $localPython; Args = @() } }
-    foreach ($name in @('py', 'python', 'python3')) {
-        $found = Get-Command $name -ErrorAction SilentlyContinue
-        if ($found -and $found.Source -notlike '*\Microsoft\WindowsApps\*') {
-            $prefix = @()
-            if ($name -eq 'py') { $prefix = @('-3') }
-            $candidates += @{ Exe = $found.Source; Args = $prefix }
-        }
-    }
-    $selected = $null
-    foreach ($candidate in $candidates) {
-        $probeArgs = @($candidate.Args) + @('-c', 'import sys;sys.exit(0 if sys.version_info >= (3,10) else 1)')
-        & $candidate.Exe @probeArgs 2>$null | Out-Null
-        if ($LASTEXITCODE -eq 0) { $selected = $candidate; break }
-    }
-    if (-not $selected) { throw 'Python 3.10+ not found. Install Python or set PYTHON_EXE to python.exe.' }
-
-    $cliArgs = @($selected.Args) + @((Join-Path $PSScriptRoot 'list_java.py'), $SourceRoot, '--out', $OutputFolder)
-    # Prefer an explicit JAVA_HOME, then the project's optional JDK8.
-    $jdkPath = $env:JAVA_HOME
-    if (-not $jdkPath -and (Test-Path -LiteralPath (Join-Path $projectRoot 'jdk8\bin\javac.exe'))) {
-        $jdkPath = Join-Path $projectRoot 'jdk8'
-    }
-    if ($jdkPath) { $cliArgs += @('--jdk', $jdkPath) }
+    $cliArgs = @((Join-Path $PSScriptRoot 'list_java.py'), $SourceRoot, '--out', $OutputFolder, '--jdk', $JdkPath)
+    Write-Host "Python: $PythonExe"
+    Write-Host "JDK: $JdkPath"
     Write-Host "Source: $SourceRoot"
     Write-Host "Output: $OutputFolder"
-    & $selected.Exe @cliArgs
+    & $PythonExe @cliArgs
     if ($LASTEXITCODE -ne 0) { throw "Java analysis failed (exit $LASTEXITCODE)." }
     Write-Host 'Completed. CSV contains classes, methods, constructors and source locations.'
     exit 0
