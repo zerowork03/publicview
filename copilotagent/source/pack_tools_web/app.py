@@ -1,5 +1,6 @@
 """file_pack Web 版: list_java / pack_files / decompile_java / trace_java のローカル Web アプリ
-使い方: python app.py [--port 8060] [--no-browser]   (127.0.0.1 のみで待ち受ける)
+使い方: python app.py --jdk <JDKフォルダ> [--port 8060] [--no-browser]   (127.0.0.1 のみで待ち受ける)
+JDK は --jdk (start.bat が config.bat の JDK_DIR を渡す) か画面の JDK パスだけを使う。PATH・JAVA_HOME は見ない。
 """
 import argparse
 import json
@@ -48,8 +49,9 @@ class Job:
 class App:
     """設定・出力先・ジョブをまとめる (テストでは base を一時フォルダにして使う)"""
 
-    def __init__(self, base=BASE):
+    def __init__(self, base=BASE, jdk_default=''):
         self.base = Path(base)
+        self.jdk_default = jdk_default
         self.output = self.base / 'output'
         self.settings_path = self.base / 'settings.json'
         self.static = BASE / 'static'
@@ -77,12 +79,16 @@ class App:
             os.replace(tmp, self.settings_path)
         return new
 
+    def jdk_path(self):
+        """画面で保存した JDK パス。空なら起動時の --jdk (config.bat の JDK_DIR)"""
+        return self.settings()['jdk_path'] or self.jdk_default
+
     def tool(self, name):
-        return jdk.find_tool(name, self.settings()['jdk_path'])
+        return jdk.find_tool(name, self.jdk_path())
 
     def state(self):
         java, javap = self.tool('java'), self.tool('javap')
-        return {'settings': self.settings(), 'java': java, 'javap': javap, 'cfr': os.path.isfile(self.cfr),
+        return {'settings': self.settings(), 'jdk_default': self.jdk_default, 'java': java, 'javap': javap, 'cfr': os.path.isfile(self.cfr),
                 'win': sys.platform == 'win32', 'sep': os.sep, 'roots': paths.roots(), 'output': str(self.output)}
 
     # ---- ジョブ ----
@@ -130,9 +136,10 @@ class App:
 
         def fn(job, out):
             r = listjava.run(root, bool(body.get('include_test')), str(out), job.log,
-                             jdk_path=self.settings()['jdk_path'])
-            return {'summary': ['一覧を書きました。', '.java %d / 型 %d / メソッド %d' % (r['files'], r['types'], r['methods'])],
-                    'outputs': [r['csv']], 'extra': {}}
+                             jdk_path=self.jdk_path())
+            return {'summary': ['一覧を書きました。', '.java %d / 型 %d / メソッド %d' % (r['files'], r['types'], r['methods']),
+                                'コメント %d 件 (comments_….csv)' % r['comments']],
+                    'outputs': [r['csv'], r['comments_csv']], 'extra': {}}
         return self.start('list', fn)
 
     def run_pack(self, body):
@@ -298,14 +305,14 @@ class Server(ThreadingHTTPServer):
         super().server_bind()
 
 
-def make_server(port=DEFAULT_PORT, base=BASE, tries=50):
+def make_server(port=DEFAULT_PORT, base=BASE, tries=50, jdk_default=''):
     """port から順に試して bind したサーバーを返す (app / allowed_hosts / port を載せる)"""
     for p in range(port, port + tries):
         try:
             srv = Server(('127.0.0.1', p), Handler)
         except OSError:
             continue
-        srv.app, srv.port = App(base), p
+        srv.app, srv.port = App(base, jdk_default), p
         srv.allowed_hosts = {'127.0.0.1:%d' % p, 'localhost:%d' % p}
         return srv
     raise OSError('使えるポートがありません (%d から %d 個試しました)' % (port, tries))
@@ -315,12 +322,16 @@ def main():
     ap = argparse.ArgumentParser(description='file_pack Web 版')
     ap.add_argument('--port', type=int, default=DEFAULT_PORT)
     ap.add_argument('--no-browser', action='store_true')
+    ap.add_argument('--jdk', default='', help='JDK フォルダ (bin\\java.exe などがある所)')
     a = ap.parse_args()
     for s in (sys.stdout, sys.stderr):
         s.reconfigure(errors='replace')
-    srv = make_server(a.port)
+    srv = make_server(a.port, jdk_default=a.jdk.strip().strip('"'))
     url = 'http://127.0.0.1:%d/' % srv.port
     print('file_pack Web 版: %s  (終了は Ctrl+C)' % url)
+    print('Python: %s' % sys.executable)
+    print('JDK:    %s' % (a.jdk or '(未指定: 画面の JDK パスを設定してください)'))
+    sys.stdout.flush()   # 画面やパイプにすぐ出す (起動確認用)
     if not a.no_browser:
         webbrowser.open(url)
     try:

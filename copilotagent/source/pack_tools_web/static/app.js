@@ -156,7 +156,7 @@ const init = async () => {
   const loadState = async () => {
     S.state = await api('/api/state');
     $('#jdk').value = S.state.settings.jdk_path;
-    $('#jdk-info').textContent = 'java: ' + (S.state.java || '見つかりません') + ' / javap: ' + (S.state.javap || '見つかりません');
+    $('#jdk-info').textContent = (S.state.settings.jdk_path ? '' : 'JDK_DIR: ' + (S.state.jdk_default || '未指定') + ' / ') + 'java: ' + (S.state.java || '見つかりません') + ' / javap: ' + (S.state.javap || '見つかりません');
   };
   await loadState();
   $('#jdk-save').onclick = async () => { await api('/api/settings', { jdk_path: $('#jdk').value }); await loadState(); };

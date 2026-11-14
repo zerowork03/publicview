@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-os.environ['JAVA_HOME'] = str(ROOT / 'jdk8')
+JDK = str(ROOT / 'jdk8')  # 使う JDK はここだけ (PATH・JAVA_HOME は見ない)
 HERE = Path(__file__).resolve().parent
 REPO = ROOT / 'source/websphere-java'
 OUT = HERE / 'results'
@@ -37,11 +37,11 @@ servlet = HERE / 'dependencies/javax.servlet-api-4.0.1.jar'
 run([tool('javac'), '-encoding', 'UTF-8', '-source', '8', '-target', '8', '-g', '-cp', servlet, '-d', classes, *sources])
 jar = OUT / 'application.jar'
 run([tool('jar'), 'cf', jar, '-C', classes, '.'])
-original_csv = listjava.run(str(src), out_dir=str(OUT / 'original'))['csv']
-skill_csv = list_java.run(str(src), out_dir=str(OUT / 'skill'))
+original_csv = listjava.run(str(src), out_dir=str(OUT / 'original'), jdk_path=JDK)['csv']
+skill_csv = list_java.run(str(src), out_dir=str(OUT / 'skill'), jdk_path=JDK)
 decoded = decompile.run([str(jar)], str(OUT / 'decompiled'), str(tool('java')), str(ROOT / 'source/pack_tools_web/lib/cfr.jar'))
 assert decoded['ok'] == 1
-decompiled_csv = listjava.run(str(OUT / 'decompiled'), out_dir=str(OUT / 'decompiled_symbols'))['csv']
+decompiled_csv = listjava.run(str(OUT / 'decompiled'), out_dir=str(OUT / 'decompiled_symbols'), jdk_path=JDK)['csv']
 tr = trace.run([str(jar)], str(src), 'com.example.kanban.BoardApiServlet', depth=0, prefix='com.example', out_dir=str(OUT / 'trace'), javap=str(tool('javap')))
 pack_markdown.run(decoded['java_files'], str(OUT / 'markdown/java'), root=str(OUT / 'decompiled'), max_kb=500)
 sql = sorted((REPO / 'app/src/main/resources').rglob('*.sql'))

@@ -8,7 +8,6 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-os.environ['JAVA_HOME'] = str(ROOT / 'jdk8')
 sys.path.insert(0, str(ROOT / 'source/pack_tools_web'))
 from tools import listjava, trace
 

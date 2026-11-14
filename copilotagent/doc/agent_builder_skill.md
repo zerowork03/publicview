@@ -58,26 +58,24 @@ java-analysis-tools.zip
         └── (例) 基本設計書.docx
 ```
 
-PowerShell での作成例:
+コマンドプロンプト（cmd.exe）での作成例（プロジェクト直下で実行。PowerShellは使いません）:
 
-```powershell
-$stage = "$env:TEMP\java-analysis-tools"
-Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
-New-Item -ItemType Directory -Path "$stage\scripts" -Force | Out-Null
-New-Item -ItemType Directory -Path "$stage\resources\java" -Force | Out-Null
-New-Item -ItemType Directory -Path "$stage\resources\sql" -Force | Out-Null
-New-Item -ItemType Directory -Path "$stage\resources\wsdl" -Force | Out-Null
-New-Item -ItemType Directory -Path "$stage\resources\properties" -Force | Out-Null
-New-Item -ItemType Directory -Path "$stage\resources\design" -Force | Out-Null
-Copy-Item SKILL.md "$stage\SKILL.md"
-Copy-Item source\skill_scripts\pack_markdown.py "$stage\scripts\"
-Copy-Item source\skill_resources\java\* "$stage\resources\java\" -Exclude "README.md" -ErrorAction SilentlyContinue
-Copy-Item source\skill_resources\sql\* "$stage\resources\sql\" -Exclude "README.md" -ErrorAction SilentlyContinue
-Copy-Item source\skill_resources\wsdl\* "$stage\resources\wsdl\" -Exclude "README.md" -ErrorAction SilentlyContinue
-Copy-Item source\skill_resources\properties\* "$stage\resources\properties\" -Exclude "README.md" -ErrorAction SilentlyContinue
-Copy-Item doc\design\* "$stage\resources\design\" -Exclude "README.md" -ErrorAction SilentlyContinue
-Compress-Archive -Path "$stage\*" -DestinationPath ".\java-analysis-tools.zip" -Force
+```bat
+set "STAGE=%CD%\_stage\java-analysis-tools"
+if exist "%STAGE%" rmdir /s /q "%STAGE%"
+mkdir "%STAGE%\scripts"
+copy SKILL.md "%STAGE%\SKILL.md"
+copy source\skill_scripts\pack_markdown.py "%STAGE%\scripts\"
+robocopy source\skill_resources\java       "%STAGE%\resources\java"       /XF README.md
+robocopy source\skill_resources\sql        "%STAGE%\resources\sql"        /XF README.md
+robocopy source\skill_resources\wsdl       "%STAGE%\resources\wsdl"       /XF README.md
+robocopy source\skill_resources\properties "%STAGE%\resources\properties" /XF README.md
+robocopy doc\design                        "%STAGE%\resources\design"     /XF README.md
+if exist java-analysis-tools.zip del java-analysis-tools.zip
+tar -a -c -f java-analysis-tools.zip -C "%STAGE%" SKILL.md scripts resources
 ```
+
+`robocopy` は正常終了でも終了コード 1 などを返します（エラーは 8 以上）。`tar` は Windows 10 以降に標準で入っています。
 
 これでディレクトリ階層は `(zip root)/resources/java/*` のように最大2段（`resources` → `java`/`sql`/`wsdl`/`properties`/`design`）となり、最大深度3の制限に余裕を持って収まる。各 `resources` サブフォルダの中身がまだ無い場合は該当する `New-Item`/`Copy-Item` の行を省略してよい。
 

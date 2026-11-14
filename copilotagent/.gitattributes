@@ -1,0 +1,4 @@
+# Keep Windows batch files with CRLF line endings (cmd "goto"/"call :label" can misbehave with LF only),
+# also in "Download ZIP" / git archive. No line-ending conversion for them.
+*.bat -text
+*.cmd -text

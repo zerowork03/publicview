@@ -229,7 +229,7 @@ def stop(msg, lines):
 
 def need_javap(javap):
     if not javap:
-        raise C.ToolError('javap が見つかりません。\nJDK（JRE ではなく）を入れて JAVA_HOME か PATH を設定するか、画面上部の JDK パスを指定してください。')
+        raise C.ToolError('javap が見つかりません。\nJDK（JRE ではなく）のフォルダを config.bat の JDK_DIR か画面上部の JDK パスに指定してください。')
 
 
 def list_classes(build, javap, log=lambda m: None):

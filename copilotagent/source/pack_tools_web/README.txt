@@ -6,8 +6,15 @@ Python 3.13 だけで動きます (pip で入れるものはありません)。
 
 起動
 ----
-  start.bat をダブルクリック   (中身は python app.py。python が無ければ py -3 を使います)
-  または  python app.py [--port 8060] [--no-browser]
+  先にプロジェクト直下の config.bat を開き、PYTHON_EXE (python.exe のフルパス) と
+  JDK_DIR (JDK のフォルダ) を記入します。設定する場所はここだけです。
+
+  start.bat をダブルクリック   (中身は "%PYTHON_EXE%" -E -s app.py --jdk "%JDK_DIR%")
+  start.bat に付けた引数は app.py に渡ります (例: start.bat --port 8070 --no-browser)
+  または  <python.exe のフルパス> -E -s app.py --jdk <JDK フォルダ> [--port 8060] [--no-browser]
+
+  ・PATH・JAVA_HOME などの環境変数は使いません。PowerShell も使いません。
+  ・python が見つからないときはエラーを表示して止まります (別の python を探しには行きません)。
 
   ・自分の PC (127.0.0.1) だけで待ち受けます。外からは見えません。
   ・ポートは 8060 から順に、空いているものを使います (使用中なら 8061, 8062 ...)。
@@ -17,13 +24,16 @@ Python 3.13 だけで動きます (pip で入れるものはありません)。
 ----------
   ・Python 3.13
   ・JDK8 など (「ソースに戻す」は java、「呼び出しをたどる」は javap を使います。JRE では javap がありません)
-    画面上部の「JDK パス」に JDK のフォルダを入れると、そこを最優先で探します。
-    空なら JAVA_HOME → PATH → C:\Program Files\Java などの順に自動で探します。
-  ・lib\cfr.jar (同梱。逆コンパイラ CFR)
+    使う JDK は config.bat の JDK_DIR (start.bat が --jdk で渡します)。
+    画面上部の「JDK パス」に保存すると、そちらが優先されます。空に戻すと JDK_DIR を使います。
+    JAVA_HOME・PATH・C:\Program Files の自動探索はしません。
+    java / javap を呼ぶときは CLASSPATH・JAVA_TOOL_OPTIONS などの環境変数を外して実行します。
+  ・lib\cfr.jar (同梱。逆コンパイラ CFR 0.152、MIT ライセンス。ライセンス文は lib\CFR_LICENSE.txt)
 
 画面 (4 つのタブ)
 -----------------
   1. 一覧             フォルダ → symbols_….csv (種別・パッケージ・クラス・メソッド・シグネチャ・ファイル)
+                      と comments_….csv (全コメントの一覧)
                       test フォルダを含めるかを選べます (既定は含めない)
   2. まとめる         選んだファイル → 目次つき Markdown (.md)。上限 KB で分割もできます (0 = 分割しない)
                       ルートを空にすると、全ファイルの共通の親フォルダからの相対パスで表示します
@@ -60,7 +70,7 @@ PowerShell 版との違い
 ---------------------
   ・同じ名前の入力を複数選んだとき (a\x.jar と b\x.jar)、出力サブフォルダは x, x_2 のように連番にします。
   ・ソートは大文字小文字を無視した順です (PowerShell の Sort-Object とほぼ同じですが、記号の並びが違うことがあります)。
-  ・java / javap の探索に「設定の JDK パス」を先頭に足しました。
+  ・java / javap は「画面の JDK パス」か「config.bat の JDK_DIR」だけから探します。
 
 テスト（開発用。同梱しない場合あり）
 ------
@@ -74,3 +84,6 @@ PowerShell 版との違い
 構文木解析への更新
 ----------------
 「一覧」はJDKの構文木(JavacTask / TreePathScanner)を使用します。JDKのjava/javacが必要です。画面上部のJDKパスが適用されます。CSVの既存6列にline, return_type, parameter_typesを追加し、コンストラクタをconstructorとして分離します。
+コメントは別ファイル comments_….csv に、1件1行で出します (kind / file / line / end_line / text)。
+javac の字句解析器から取り出したもので、クラスやメソッドには紐づけません。文字列中の // などはコメントとして扱いません。
+class フォルダ・jar からの一覧は、プロジェクト直下の list_class.bat で作れます (CFR で戻してから同じ構文木処理。列は同じ)。

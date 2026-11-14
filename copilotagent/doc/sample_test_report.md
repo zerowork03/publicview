@@ -23,5 +23,5 @@
 - public を省略したインターフェースのメソッド: 検出成功（AST方式）。
 - 逆コンパイル結果の再コンパイル・実行比較は、このサンプルの出力5について確認したものです。任意のプログラムの完全な同値性を保証するものではありません。
 
-再実行: Pythonで source/sample_test/run_tests.py を実行。JAVA_HOMEでJDKを指定できます。
+再実行: test フォルダの test_sample.bat（config.bat の JDK_DIR を使用）、または python source/sample_test/run_tests.py <JDKフォルダ>。
 生成したJava原本は source/sample_test/java、詳細結果は source/sample_test/results/report.json にあります。

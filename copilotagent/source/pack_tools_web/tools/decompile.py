@@ -26,7 +26,7 @@ def run(targets, out_dir, java, cfr, log=lambda m: None):
     if not os.path.isfile(cfr):
         raise C.ToolError('CFR が見つかりません。\n%s\n\nzip をフォルダごと展開し直してください。' % cfr)
     if not java:
-        raise C.ToolError('java コマンドが見つかりません。\nJDK8 などを入れて PATH を通すか、画面上部の JDK パスを指定してください。')
+        raise C.ToolError('java コマンドが見つかりません。\nconfig.bat の JDK_DIR か、画面上部の JDK パスに JDK のフォルダを指定してください。')
     missing = [t for t in targets if not os.path.isfile(t)]
     if missing:
         raise C.ToolError('ファイルが見つかりません。\n' + '\n'.join(missing))

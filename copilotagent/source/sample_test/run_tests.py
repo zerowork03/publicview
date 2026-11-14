@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-os.environ['JAVA_HOME'] = str(ROOT / 'jdk8')
+JDK = sys.argv[1] if len(sys.argv) > 1 else str(ROOT / 'jdk8')  # 引数の JDK フォルダだけを使う (PATH・JAVA_HOME は見ない)
 HERE = Path(__file__).resolve().parent
 OUT = HERE / 'results'
 SRC = HERE / 'java'
@@ -25,15 +25,14 @@ def load(name):
 
 standalone = load('list_java')
 packer = load('pack_markdown')
-JAVA_HOME = os.environ.get('JAVA_HOME', r'C:\Program Files\Java\jdk-24')
 def tool(name):
-    found = jdk.find_tool(name, JAVA_HOME)
+    found = jdk.find_tool(name, JDK)
     if not found:
         raise RuntimeError(f'Missing JDK tool: {name}')
     return found
 
 def command(args):
-    result = subprocess.run([str(a) for a in args], capture_output=True, text=True)
+    result = subprocess.run([str(a) for a in args], capture_output=True, text=True, env=jdk.child_env())
     if result.returncode:
         raise RuntimeError(result.stdout + result.stderr)
     return result.stdout.strip()
@@ -94,8 +93,8 @@ rebuilt.mkdir(exist_ok=True)
 command([tool('javac'), '-encoding', 'UTF-8', '-source', '8', '-target', '8', '-d', rebuilt, *decoded['java_files']])
 check('decompiled sources recompile and execute', command([tool('java'), '-cp', rebuilt, 'demo.Main']) == '5')
 
-web_csv = listjava.run(str(SRC), out_dir=str(OUT / 'web_symbols'))['csv']
-cli_csv = standalone.run(str(SRC), out_dir=str(OUT / 'skill_symbols'))
+web_csv = listjava.run(str(SRC), out_dir=str(OUT / 'web_symbols'), jdk_path=JDK)['csv']
+cli_csv = standalone.run(str(SRC), out_dir=str(OUT / 'skill_symbols'), jdk_path=JDK)
 def rows(path):
     with open(path, encoding='utf-8-sig', newline='') as f:
         return list(csv.DictReader(f))
@@ -108,7 +107,7 @@ check('private method extracted', any(r['method'] == 'label' for r in sr))
 implicit_found = any(r['class'] == 'Operation' and r['method'] == 'add' for r in sr)
 check('implicit public interface method extracted', implicit_found)
 limitations = []
-standalone.run(str(OUT / 'decompiled'), out_dir=str(OUT / 'decompiled_symbols'))
+standalone.run(str(OUT / 'decompiled'), out_dir=str(OUT / 'decompiled_symbols'), jdk_path=JDK)
 tr = trace.run([str(jar)], str(SRC), 'demo.Main', depth=0, prefix='demo', out_dir=str(OUT / 'trace'), javap=tool('javap'))
 trace_rows = rows(OUT / 'trace/trace.csv')
 reached = {r['クラス'] for r in trace_rows}
@@ -126,7 +125,7 @@ lines += [f'| {c["test"]} | {"PASS" if c["passed"] else "FAIL"} |' for c in chec
 lines += ['', '## 検出した制約', '',
           f'- public を省略したインターフェースのメソッド: {"検出成功（AST方式）" if implicit_found else "抽出漏れ"}。',
           '- 逆コンパイル結果の再コンパイル・実行比較は、このサンプルの出力5について確認したものです。任意のプログラムの完全な同値性を保証するものではありません。',
-          '', '再実行: Pythonで source/sample_test/run_tests.py を実行。JAVA_HOMEでJDKを指定できます。',
+          '', '再実行: test フォルダの test_sample.bat（config.bat の JDK_DIR を使用）、または python source/sample_test/run_tests.py <JDKフォルダ>。',
           '生成したJava原本は source/sample_test/java、詳細結果は source/sample_test/results/report.json にあります。']
 (ROOT / 'doc/sample_test_report.md').write_text('\n'.join(lines) + '\n', encoding='utf-8')
 print(json.dumps(report, ensure_ascii=False, indent=2))

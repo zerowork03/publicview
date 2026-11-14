@@ -19,7 +19,11 @@ description: Java ソースの一覧化（パッケージ・クラス・メソ�
 
 Web UIの「一覧」はJDKの構文木（JavacTask / TreePathScanner）を使用する。正規表現によるJava宣言解析は行わない。生成したsymbols CSVをresources/java/に置き、エージェントはそれを参照する。ローカルのsource/skill_scripts/list_java.pyも同じ構文木処理を呼ぶ補助コマンドであり、Copilot内で実行するものではない。
 
-CSV列: kind, package, class, method, signature, file, line, return_type, parameter_types。constructorはmethodと分離する。signatureはソース上の型表記であり、完全修飾型・JVMディスクリプタではない。内部クラスはOuter$Inner、ローカル/匿名クラスは行番号付きの識別子で示す。宣言の構文解析と呼び出し先の意味解析を混同しない。
+CSV列: kind, package, class, method, signature, file, line, return_type, parameter_types。constructorはmethodと分離する。
+
+コメントは別のCSV（comments_….csv）。列: kind（javadoc / line_comment / block_comment）, file, line, end_line, text。javacの字句解析器が取り出したコメントを1件1行で書かれた順に並べたもので、クラス・メソッドには紐づけていない。どの宣言の説明かを判断するときは、file と line を symbols CSV の file・line と突き合わせ、宣言の直前にあるコメントかどうかを確認する。
+
+class/jarから作ったCSV（list_class.bat）は逆コンパイル結果を同じ処理で解析したもので、列は同じだが、lineは逆コンパイル後のソースの行。.classにコメントは残らないため、comments CSVにはCFRのヘッダ（Decompiled with CFR）しか出ない。signatureはソース上の型表記であり、完全修飾型・JVMディスクリプタではない。内部クラスはOuter$Inner、ローカル/匿名クラスは行番号付きの識別子で示す。宣言の構文解析と呼び出し先の意味解析を混同しない。
 
 ## scripts/pack_markdown.py — 複数ファイルを Markdown に集約
 
