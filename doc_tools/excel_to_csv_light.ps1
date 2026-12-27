@@ -8,7 +8,7 @@
 
 # excel_to_csv_light.ps1
 # Excel (.xlsx / .xlsm) から、デザイン・罫線・色・条件付き書式などを除き、
-# セルの値・数式・取り消し線の有無だけを軽量CSVへ出力します。
+# セルの値・数式・取り消し線・文字色・背景色・太字だけを軽量CSVへ出力します。
 # Excel 本体は使いません（OpenXML を直接読みます）。Windows PowerShell 5.1 で動作します。
 
 $ErrorActionPreference = "Stop"
@@ -140,6 +140,9 @@ public class ExcelCsvLightCell {
     public string Value = "";
     public string Formula = "";
     public string Strike = "";
+    public string ForeColor = "";
+    public string BackColor = "";
+    public string Bold = "";
 }
 
 public class ExcelCsvLightSheet {
@@ -157,10 +160,13 @@ public static class ExcelCsvLightEngine {
     private class SstItem {
         public string Text = "";
         public List<bool?> RunStrikes; // null = 継承, true/false = 明示
+        public List<bool?> RunBolds;
+        public List<string> RunColors;
         public List<int> RunLengths;
     }
     private class XfInfo {
         public int FontId;
+        public int FillId;
         public bool IsDate;
     }
     private class SharedMaster {
@@ -172,6 +178,306 @@ public static class ExcelCsvLightEngine {
         public ExcelCsvLightCell Cell;
         public string SharedSi;
         public bool SharedHasText;
+    }
+
+    private class FontStyleLite {
+        public bool Strike;
+        public bool Bold;
+        public string Color;
+    }
+    private class StylePack {
+        public List<FontStyleLite> Fonts = new List<FontStyleLite>();
+        public List<string> Fills = new List<string>();
+        public List<XfInfo> Xfs = new List<XfInfo>();
+        public List<string> Indexed = new List<string>();
+        public string[] Theme = new string[12];
+    }
+    private class RunPack {
+        public List<int> Strikes;
+        public List<int> Bolds;
+        public List<string> Colors;
+        public void Add(int strike, int bold, string color) {
+            if (Strikes == null) { Strikes = new List<int>(); Bolds = new List<int>(); Colors = new List<string>(); }
+            Strikes.Add(strike);
+            Bolds.Add(bold);
+            Colors.Add(color);
+        }
+    }
+
+    private static string ApplyTintLite(string hex, double tint) {
+        if (string.IsNullOrEmpty(hex) || hex.Length != 7 || tint == 0.0) return hex;
+        int r = Convert.ToInt32(hex.Substring(1, 2), 16);
+        int g = Convert.ToInt32(hex.Substring(3, 2), 16);
+        int b = Convert.ToInt32(hex.Substring(5, 2), 16);
+        if (tint < 0) {
+            double f = 1.0 + tint;
+            r = (int)Math.Round(r * f);
+            g = (int)Math.Round(g * f);
+            b = (int)Math.Round(b * f);
+        } else {
+            r = (int)Math.Round(r * (1.0 - tint) + 255.0 * tint);
+            g = (int)Math.Round(g * (1.0 - tint) + 255.0 * tint);
+            b = (int)Math.Round(b * (1.0 - tint) + 255.0 * tint);
+        }
+        if (r < 0) r = 0; else if (r > 255) r = 255;
+        if (g < 0) g = 0; else if (g > 255) g = 255;
+        if (b < 0) b = 0; else if (b > 255) b = 255;
+        return string.Format("#{0:X2}{1:X2}{2:X2}", r, g, b);
+    }
+
+    private static string IndexedHexLite(int index, List<string> custom) {
+        if (index == 64 || index == 65 || index < 0) return null;
+        if (custom != null && index < custom.Count && !string.IsNullOrEmpty(custom[index])) return custom[index];
+        switch (index) {
+            case 0: return "#000000";
+            case 1: return "#FFFFFF";
+            case 2: return "#FF0000";
+            case 3: return "#00FF00";
+            case 4: return "#0000FF";
+            case 5: return "#FFFF00";
+            case 6: return "#FF00FF";
+            case 7: return "#00FFFF";
+            case 8: return "#000000";
+            case 9: return "#FFFFFF";
+            case 10: return "#FF0000";
+            case 11: return "#00FF00";
+            case 12: return "#0000FF";
+            case 13: return "#FFFF00";
+            case 14: return "#FF00FF";
+            case 15: return "#00FFFF";
+            case 16: return "#800000";
+            case 17: return "#008000";
+            case 18: return "#000080";
+            case 19: return "#808000";
+            case 20: return "#800080";
+            case 21: return "#008080";
+            case 22: return "#C0C0C0";
+            case 23: return "#808080";
+            case 24: return "#9999FF";
+            case 25: return "#993366";
+            case 26: return "#FFFFCC";
+            case 27: return "#CCFFFF";
+            case 28: return "#660066";
+            case 29: return "#FF8080";
+            case 30: return "#0066CC";
+            case 31: return "#CCCCFF";
+            case 32: return "#000080";
+            case 33: return "#FF00FF";
+            case 34: return "#FFFF00";
+            case 35: return "#00FFFF";
+            case 36: return "#800080";
+            case 37: return "#800000";
+            case 38: return "#008080";
+            case 39: return "#0000FF";
+            case 40: return "#00CCFF";
+            case 41: return "#CCFFFF";
+            case 42: return "#CCFFCC";
+            case 43: return "#FFFF99";
+            case 44: return "#99CCFF";
+            case 45: return "#FF99CC";
+            case 46: return "#CC99FF";
+            case 47: return "#FFCC99";
+            case 48: return "#3366FF";
+            case 49: return "#33CCCC";
+            case 50: return "#99CC00";
+            case 51: return "#FFCC00";
+            case 52: return "#FF9900";
+            case 53: return "#FF6600";
+            case 54: return "#666699";
+            case 55: return "#969696";
+            case 56: return "#003366";
+            case 57: return "#339966";
+            case 58: return "#003300";
+            case 59: return "#333300";
+            case 60: return "#993300";
+            case 61: return "#993366";
+            case 62: return "#333399";
+            case 63: return "#333333";
+            default: return null;
+        }
+    }
+
+    private static string ResolveColorLite(XmlReader xr, StylePack pack, bool fontColor) {
+        string auto = xr.GetAttribute("auto");
+        if (auto == "1" || auto == "true") return null;
+        string rgb = xr.GetAttribute("rgb");
+        string hex = null;
+        string themeAttr = xr.GetAttribute("theme");
+        if (!string.IsNullOrEmpty(rgb)) {
+            if (rgb.Length == 8) hex = "#" + rgb.Substring(2, 6).ToUpperInvariant();
+            else if (rgb.Length == 6) hex = "#" + rgb.ToUpperInvariant();
+        } else if (!string.IsNullOrEmpty(themeAttr)) {
+            int tIdx = -1;
+            if (int.TryParse(themeAttr, out tIdx) && pack.Theme != null && tIdx >= 0 && tIdx < pack.Theme.Length) {
+                hex = pack.Theme[tIdx];
+            }
+            string tintAttr0 = xr.GetAttribute("tint");
+            double tint0 = 0.0;
+            bool hasTint = !string.IsNullOrEmpty(tintAttr0) && double.TryParse(tintAttr0, NumberStyles.Float, CultureInfo.InvariantCulture, out tint0) && tint0 != 0.0;
+            if (fontColor && tIdx == 1 && !hasTint) return null;
+        } else {
+            string idxAttr = xr.GetAttribute("indexed");
+            if (!string.IsNullOrEmpty(idxAttr)) {
+                int idx;
+                if (int.TryParse(idxAttr, out idx)) hex = IndexedHexLite(idx, pack.Indexed);
+            }
+        }
+        if (hex != null) {
+            string tintAttr = xr.GetAttribute("tint");
+            if (!string.IsNullOrEmpty(tintAttr)) {
+                double tintVal;
+                if (double.TryParse(tintAttr, NumberStyles.Float, CultureInfo.InvariantCulture, out tintVal)) {
+                    hex = ApplyTintLite(hex, tintVal);
+                }
+            }
+        }
+        return hex;
+    }
+
+    private static string[] ReadThemeLite(ZipArchive zip) {
+        string[] themeColors = new string[12];
+        XmlDocument themeDoc = LoadXml(zip, "xl/theme/theme1.xml");
+        if (themeDoc == null || themeDoc.DocumentElement == null) return themeColors;
+        XmlNamespaceManager nsmT = new XmlNamespaceManager(themeDoc.NameTable);
+        nsmT.AddNamespace("a", "http://schemas.openxmlformats.org/drawingml/2006/main");
+        XmlNode clrScheme = themeDoc.SelectSingleNode("//a:clrScheme", nsmT);
+        if (clrScheme == null) return themeColors;
+        string[] tagOrder = new string[] { "lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink" };
+        for (int ti = 0; ti < tagOrder.Length; ti++) {
+            XmlNode node = clrScheme.SelectSingleNode("a:" + tagOrder[ti], nsmT);
+            if (node == null) continue;
+            XmlElement srgb = node.SelectSingleNode("a:srgbClr", nsmT) as XmlElement;
+            if (srgb != null) {
+                themeColors[ti] = "#" + srgb.GetAttribute("val").ToUpperInvariant();
+            } else {
+                XmlElement sys = node.SelectSingleNode("a:sysClr", nsmT) as XmlElement;
+                if (sys != null && sys.HasAttribute("lastClr")) {
+                    themeColors[ti] = "#" + sys.GetAttribute("lastClr").ToUpperInvariant();
+                }
+            }
+        }
+        return themeColors;
+    }
+
+    private static string RgbAttrToHex(string rgb) {
+        if (string.IsNullOrEmpty(rgb)) return null;
+        if (rgb.Length == 8) return "#" + rgb.Substring(2, 6).ToUpperInvariant();
+        if (rgb.Length == 6) return "#" + rgb.ToUpperInvariant();
+        return null;
+    }
+
+    private static string BoldLabelLite(bool cellBold, List<bool?> runBolds) {
+        if (runBolds == null || runBolds.Count == 0) return cellBold ? "あり" : "";
+        bool any = false, all = true;
+        foreach (bool? rb in runBolds) {
+            bool eff = rb.HasValue ? rb.Value : cellBold;
+            if (eff) any = true; else all = false;
+        }
+        if (any && all) return "あり";
+        if (any) return "一部あり";
+        return "";
+    }
+
+    private static string ColorLabelLite(string cellColor, List<string> runColors) {
+        if (runColors == null || runColors.Count == 0) return cellColor == null ? "" : cellColor;
+        List<string> distinct = new List<string>();
+        foreach (string rc in runColors) {
+            string eff = rc != null ? rc : cellColor;
+            if (string.IsNullOrEmpty(eff)) continue;
+            if (!distinct.Contains(eff)) distinct.Add(eff);
+        }
+        if (distinct.Count == 0) return "";
+        if (distinct.Count == 1) return distinct[0];
+        return string.Join(", ", distinct.ToArray());
+    }
+    private static StylePack ReadStylesLite(ZipArchive zip) {
+        StylePack pack = new StylePack();
+        pack.Theme = ReadThemeLite(zip);
+        ZipArchiveEntry e = FindEntry(zip, "xl/styles.xml");
+        if (e == null) return pack;
+        Dictionary<int, string> custom = new Dictionary<int, string>();
+        using (Stream st = e.Open())
+        using (XmlReader xr = XmlReader.Create(st, ReaderSettings())) {
+            string section = "";
+            bool inFont = false;
+            FontStyleLite curFont = null;
+            bool inFill = false;
+            string patternType = "";
+            string fg = null;
+            string bg = null;
+            string grad = null;
+            bool inGradient = false;
+            bool inIndexed = false;
+            while (xr.Read()) {
+                if (xr.NodeType == XmlNodeType.Element) {
+                    string ln = xr.LocalName;
+                    if (ln == "numFmts" || ln == "fonts" || ln == "fills" || ln == "cellXfs" || ln == "colors") { section = ln; continue; }
+                    if (ln == "borders" || ln == "cellStyleXfs" || ln == "dxfs" || ln == "tableStyles") { section = ""; continue; }
+                    if (section == "numFmts" && ln == "numFmt") {
+                        int id;
+                        if (int.TryParse(xr.GetAttribute("numFmtId"), out id)) custom[id] = xr.GetAttribute("formatCode") ?? "";
+                    } else if (section == "colors" && ln == "indexedColors") {
+                        inIndexed = !xr.IsEmptyElement;
+                    } else if (section == "colors" && inIndexed && ln == "rgbColor") {
+                        pack.Indexed.Add(RgbAttrToHex(xr.GetAttribute("rgb")));
+                    } else if (section == "fonts" && ln == "font") {
+                        curFont = new FontStyleLite();
+                        if (xr.IsEmptyElement) pack.Fonts.Add(curFont);
+                        else inFont = true;
+                    } else if (section == "fonts" && inFont && ln == "strike") {
+                        curFont.Strike = IsOn(xr);
+                    } else if (section == "fonts" && inFont && ln == "b") {
+                        curFont.Bold = IsOn(xr);
+                    } else if (section == "fonts" && inFont && ln == "color") {
+                        curFont.Color = ResolveColorLite(xr, pack, true);
+                    } else if (section == "fills" && ln == "fill") {
+                        inFill = !xr.IsEmptyElement;
+                        patternType = "";
+                        fg = null;
+                        bg = null;
+                        grad = null;
+                        inGradient = false;
+                        if (xr.IsEmptyElement) pack.Fills.Add(null);
+                    } else if (section == "fills" && inFill && ln == "patternFill") {
+                        patternType = xr.GetAttribute("patternType") ?? "";
+                    } else if (section == "fills" && inFill && ln == "gradientFill") {
+                        inGradient = !xr.IsEmptyElement;
+                    } else if (section == "fills" && inFill && ln == "fgColor") {
+                        fg = ResolveColorLite(xr, pack, false);
+                    } else if (section == "fills" && inFill && ln == "bgColor") {
+                        bg = ResolveColorLite(xr, pack, false);
+                    } else if (section == "fills" && inFill && inGradient && ln == "color" && grad == null) {
+                        grad = ResolveColorLite(xr, pack, false);
+                    } else if (section == "cellXfs" && ln == "xf") {
+                        XfInfo x = new XfInfo();
+                        int fid = 0, flid = 0, nid = 0;
+                        if (int.TryParse(xr.GetAttribute("fontId"), out fid)) x.FontId = fid;
+                        if (int.TryParse(xr.GetAttribute("fillId"), out flid)) x.FillId = flid;
+                        int.TryParse(xr.GetAttribute("numFmtId"), out nid);
+                        string code;
+                        if (!custom.TryGetValue(nid, out code)) code = null;
+                        x.IsDate = IsDateFmt(nid, code);
+                        pack.Xfs.Add(x);
+                    }
+                } else if (xr.NodeType == XmlNodeType.EndElement) {
+                    string ln = xr.LocalName;
+                    if (ln == "font" && inFont) { pack.Fonts.Add(curFont); inFont = false; }
+                    else if (ln == "fill" && inFill) {
+                        string use = null;
+                        if (!string.IsNullOrEmpty(patternType) && patternType != "none" && patternType != "gray125") {
+                            use = fg != null ? fg : bg;
+                        } else if (string.IsNullOrEmpty(patternType) && grad != null) {
+                            use = grad;
+                        }
+                        pack.Fills.Add(use);
+                        inFill = false;
+                    } else if (ln == "indexedColors") inIndexed = false;
+                    else if (ln == "gradientFill") inGradient = false;
+                    else if (ln == section) section = "";
+                }
+            }
+        }
+        return pack;
     }
 
     private static readonly Regex RxLiteral = new Regex("\"[^\"]*\"", RegexOptions.Compiled);
@@ -192,10 +498,8 @@ public static class ExcelCsvLightEngine {
                 if (d == "1" || d == "true") date1904 = true;
             }
             Dictionary<string, string> rels = ReadRels(zip);
-            List<SstItem> sst = ReadSharedStrings(zip);
-            List<bool> fontStrike;
-            List<XfInfo> xfs;
-            ReadStyles(zip, out fontStrike, out xfs);
+            StylePack pack = ReadStylesLite(zip);
+            List<SstItem> sst = ReadSharedStrings(zip, pack);
 
             foreach (XmlElement sh in Descendants(wb.DocumentElement, "sheet")) {
                 string name = sh.GetAttribute("name");
@@ -213,7 +517,7 @@ public static class ExcelCsvLightEngine {
                 ExcelCsvLightSheet sheet = new ExcelCsvLightSheet();
                 sheet.Name = name;
                 sheet.Hidden = hidden;
-                ReadSheet(zip, target, sst, fontStrike, xfs, date1904, sheet);
+                ReadSheet(zip, target, sst, pack, date1904, sheet);
                 book.Sheets.Add(sheet);
             }
         }
@@ -291,7 +595,7 @@ public static class ExcelCsvLightEngine {
         return !(v == "0" || v == "false" || v == "off");
     }
 
-    private static List<SstItem> ReadSharedStrings(ZipArchive zip) {
+    private static List<SstItem> ReadSharedStrings(ZipArchive zip, StylePack pack) {
         List<SstItem> list = new List<SstItem>();
         ZipArchiveEntry e = FindEntry(zip, "xl/sharedStrings.xml");
         if (e == null) return list;
@@ -300,6 +604,8 @@ public static class ExcelCsvLightEngine {
             SstItem cur = null;
             bool inRun = false, inRPr = false, inRPh = false, inT = false;
             bool? runStrike = null;
+            bool? runBold = null;
+            string runColor = null;
             bool runHasRPr = false;
             StringBuilder text = new StringBuilder();
             StringBuilder runText = new StringBuilder();
@@ -316,10 +622,14 @@ public static class ExcelCsvLightEngine {
                         else if (ln == "r") {
                             inRun = !xr.IsEmptyElement;
                             runStrike = null;
+                            runBold = null;
+                            runColor = null;
                             runHasRPr = false;
                             runText.Length = 0;
                         } else if (ln == "rPr") { runHasRPr = true; if (!xr.IsEmptyElement) inRPr = true; }
                         else if (inRPr && ln == "strike") { runStrike = IsOn(xr); }
+                        else if (inRPr && ln == "b") { runBold = IsOn(xr); }
+                        else if (inRPr && ln == "color") { runColor = ResolveColorLite(xr, pack, true); }
                         else if (ln == "t") { if (!xr.IsEmptyElement) inT = true; }
                     }
                 } else if (xr.NodeType == XmlNodeType.Text || xr.NodeType == XmlNodeType.CDATA || xr.NodeType == XmlNodeType.SignificantWhitespace || xr.NodeType == XmlNodeType.Whitespace) {
@@ -333,8 +643,15 @@ public static class ExcelCsvLightEngine {
                     else if (ln == "rPh") inRPh = false;
                     else if (ln == "rPr") inRPr = false;
                     else if (ln == "r" && cur != null) {
-                        if (cur.RunStrikes == null) { cur.RunStrikes = new List<bool?>(); cur.RunLengths = new List<int>(); }
-                        if (runText.Length > 0) { if (runHasRPr && !runStrike.HasValue) runStrike = false; cur.RunStrikes.Add(runStrike); cur.RunLengths.Add(runText.Length); }
+                        if (cur.RunStrikes == null) { cur.RunStrikes = new List<bool?>(); cur.RunBolds = new List<bool?>(); cur.RunColors = new List<string>(); cur.RunLengths = new List<int>(); }
+                        if (runText.Length > 0) {
+                            if (runHasRPr && !runStrike.HasValue) runStrike = false;
+                            if (runHasRPr && !runBold.HasValue) runBold = false;
+                            cur.RunStrikes.Add(runStrike);
+                            cur.RunBolds.Add(runBold);
+                            cur.RunColors.Add(runColor);
+                            cur.RunLengths.Add(runText.Length);
+                        }
                         inRun = false;
                     } else if (ln == "si" && cur != null) {
                         cur.Text = text.ToString();
@@ -448,7 +765,8 @@ public static class ExcelCsvLightEngine {
         return v;
     }
 
-    private static void ReadSheet(ZipArchive zip, string entryName, List<SstItem> sst, List<bool> fontStrike, List<XfInfo> xfs, bool date1904, ExcelCsvLightSheet sheet) {
+    private static void ReadSheet(ZipArchive zip, string entryName, List<SstItem> sst, StylePack pack, bool date1904, ExcelCsvLightSheet sheet) {
+        List<XfInfo> xfs = pack.Xfs;
         ZipArchiveEntry e = FindEntry(zip, entryName);
         if (e == null) return;
         List<RawCell> raws = new List<RawCell>();
@@ -463,7 +781,11 @@ public static class ExcelCsvLightEngine {
             string fType = "", fSi = "";
             bool fSeen = false;
             List<bool?> isRuns = null;
+            List<bool?> isBolds = null;
+            List<string> isColors = null;
             bool? isRunStrike = null;
+            bool? isRunBold = null;
+            string isRunColor = null;
             bool isRunHasRPr = false;
 
             while (xr.Read()) {
@@ -498,7 +820,7 @@ public static class ExcelCsvLightEngine {
                             fSb.Length = 0; vSb.Length = 0; isSb.Length = 0;
                             fType = ""; fSi = ""; fSeen = false;
                             inF = inV = inIs = inIsT = inIsRun = inIsRPr = inRPh = false;
-                            isRuns = null; isRunStrike = null;
+                            isRuns = null; isBolds = null; isColors = null; isRunStrike = null; isRunBold = null; isRunColor = null;
                             if (!xr.IsEmptyElement) inCell = true;
                         } else if (ln == "sheetData") {
                         }
@@ -517,9 +839,11 @@ public static class ExcelCsvLightEngine {
                     } else if (inIs) {
                         if (ln == "rPh") { if (!xr.IsEmptyElement) inRPh = true; }
                         else if (inRPh) { }
-                        else if (ln == "r") { inIsRun = !xr.IsEmptyElement; isRunStrike = null; isRunHasRPr = false; runSb.Length = 0; }
+                        else if (ln == "r") { inIsRun = !xr.IsEmptyElement; isRunStrike = null; isRunBold = null; isRunColor = null; isRunHasRPr = false; runSb.Length = 0; }
                         else if (ln == "rPr") { isRunHasRPr = true; if (!xr.IsEmptyElement) inIsRPr = true; }
                         else if (inIsRPr && ln == "strike") { isRunStrike = IsOn(xr); }
+                        else if (inIsRPr && ln == "b") { isRunBold = IsOn(xr); }
+                        else if (inIsRPr && ln == "color") { isRunColor = ResolveColorLite(xr, pack, true); }
                         else if (ln == "t") { if (!xr.IsEmptyElement) inIsT = true; }
                     }
                 } else if (nt == XmlNodeType.Text || nt == XmlNodeType.CDATA || nt == XmlNodeType.SignificantWhitespace || nt == XmlNodeType.Whitespace) {
@@ -539,9 +863,12 @@ public static class ExcelCsvLightEngine {
                         else if (ln == "rPr" && inIs) inIsRPr = false;
                         else if (ln == "r" && inIs) {
                             if (runSb.Length > 0) {
-                                if (isRuns == null) isRuns = new List<bool?>();
+                                if (isRuns == null) { isRuns = new List<bool?>(); isBolds = new List<bool?>(); isColors = new List<string>(); }
                                 if (isRunHasRPr && !isRunStrike.HasValue) isRunStrike = false;
+                                if (isRunHasRPr && !isRunBold.HasValue) isRunBold = false;
                                 isRuns.Add(isRunStrike);
+                                isBolds.Add(isRunBold);
+                                isColors.Add(isRunColor);
                             }
                             inIsRun = false;
                         } else if (ln == "is") inIs = false;
@@ -552,20 +879,35 @@ public static class ExcelCsvLightEngine {
                             if (row <= 0) row = curRow;
                             XfInfo xf = (sIdx >= 0 && sIdx < xfs.Count) ? xfs[sIdx] : null;
                             bool cellStrike = false;
-                            if (xf != null && xf.FontId >= 0 && xf.FontId < fontStrike.Count) cellStrike = fontStrike[xf.FontId];
+                            bool cellBold = false;
+                            string cellColor = null;
+                            string cellFill = null;
+                            if (xf != null && xf.FontId >= 0 && xf.FontId < pack.Fonts.Count) {
+                                FontStyleLite fi = pack.Fonts[xf.FontId];
+                                cellStrike = fi.Strike;
+                                cellBold = fi.Bold;
+                                cellColor = fi.Color;
+                            }
+                            if (xf != null && xf.FillId >= 0 && xf.FillId < pack.Fills.Count) cellFill = pack.Fills[xf.FillId];
 
                             string vText = vSb.ToString();
                             string disp = "";
                             List<bool?> runs = null;
+                            List<bool?> bolds = null;
+                            List<string> colors = null;
                             if (cType == "s") {
                                 int idx;
                                 if (int.TryParse(vText, out idx) && idx >= 0 && idx < sst.Count) {
                                     disp = sst[idx].Text;
                                     runs = sst[idx].RunStrikes;
+                                    bolds = sst[idx].RunBolds;
+                                    colors = sst[idx].RunColors;
                                 }
                             } else if (cType == "inlineStr") {
                                 disp = isSb.ToString();
                                 runs = isRuns;
+                                bolds = isBolds;
+                                colors = isColors;
                             } else if (cType == "b") {
                                 disp = (vText == "1" || vText == "true") ? "TRUE" : "FALSE";
                             } else if (cType == "str" || cType == "e") {
@@ -589,6 +931,9 @@ public static class ExcelCsvLightEngine {
                             cell.Address = ColLetter(col) + row.ToString(CultureInfo.InvariantCulture);
                             cell.Value = disp;
                             cell.Strike = StrikeLabel(cellStrike, runs);
+                            cell.Bold = BoldLabelLite(cellBold, bolds);
+                            cell.ForeColor = ColorLabelLite(cellColor, colors);
+                            cell.BackColor = cellFill == null ? "" : cellFill;
                             RawCell rc = new RawCell();
                             rc.Cell = cell;
                             if (hasFormula) {
@@ -737,7 +1082,7 @@ public static class ExcelCsvLightEngine {
     // 1ブック分のCSV本文（見出し行つき、CRLF）
     public static string BuildCsv(ExcelCsvLightBook book, string fileLabel) {
         StringBuilder sb = new StringBuilder(65536);
-        sb.Append("ファイル,シート,シート状態,アドレス,行番号,列番号,表示値,数式,取り消し線\r\n");
+        sb.Append("ファイル,シート,シート状態,アドレス,行番号,列番号,表示値,数式,取り消し線,文字色,背景色,太字\r\n");
         foreach (ExcelCsvLightSheet sh in book.Sheets) {
             foreach (ExcelCsvLightCell c in sh.Cells) {
                 sb.Append(CsvField(fileLabel)).Append(',');
@@ -748,7 +1093,10 @@ public static class ExcelCsvLightEngine {
                 sb.Append(c.Col.ToString(CultureInfo.InvariantCulture)).Append(',');
                 sb.Append(CsvField(c.Value)).Append(',');
                 sb.Append(CsvField(c.Formula)).Append(',');
-                sb.Append(c.Strike).Append("\r\n");
+                sb.Append(c.Strike).Append(',');
+                sb.Append(CsvField(c.ForeColor)).Append(',');
+                sb.Append(CsvField(c.BackColor)).Append(',');
+                sb.Append(c.Bold).Append("\r\n");
             }
         }
         return sb.ToString();
@@ -1058,17 +1406,17 @@ function New-ExcelCsvLightForm {
 
     $lblNote = New-Object System.Windows.Forms.Label
     $lblNote.Name = "lblNote"
-    $lblNote.Text = "※ デザイン・罫線・色・条件付き書式・図形/画像は除外し、値・数式・取り消し線の有無のみを軽量出力します（Excel不要・高速）。" + [Environment]::NewLine + "　 出力はブックごとに <頭文字>_<ブック名>_light.csv（入力のフォルダ構成を保って保存）。.xls は xls_to_xlsx.ps1 で変換してください。"
+    $lblNote.Text = "※ 罫線・斜体・条件付き書式・図形/画像は除外し、値・数式・取り消し線・文字色・背景色・太字のみを軽量出力します（Excel不要・高速）。" + [Environment]::NewLine + "　 出力はブックごとに <頭文字>_<ブック名>_light.csv（入力のフォルダ構成を保って保存）。.xls は xls_to_xlsx.ps1 で変換してください。"
     $lblNote.Location = New-Object System.Drawing.Point(16, 146)
-    $lblNote.Size = New-Object System.Drawing.Size(708, 44)
+    $lblNote.Size = New-Object System.Drawing.Size(708, 58)
     $form.Controls.Add($lblNote)
 
-    $btnStart = New-LightButton -Text "変換開始" -X 16 -Y 198 -W 120 -H 32
+    $btnStart = New-LightButton -Text "変換開始" -X 16 -Y 214 -W 120 -H 32
     $btnStart.Name = "btnStart"
-    $btnCancel = New-LightButton -Text "中止" -X 146 -Y 198 -W 100 -H 32
+    $btnCancel = New-LightButton -Text "中止" -X 146 -Y 214 -W 100 -H 32
     $btnCancel.Name = "btnCancel"
     $btnCancel.Enabled = $false
-    $btnOpen = New-LightButton -Text "出力フォルダを開く" -X 256 -Y 198 -W 160 -H 32
+    $btnOpen = New-LightButton -Text "出力フォルダを開く" -X 256 -Y 214 -W 160 -H 32
     $btnOpen.Name = "btnOpen"
     $form.Controls.Add($btnStart)
     $form.Controls.Add($btnCancel)
@@ -1076,20 +1424,20 @@ function New-ExcelCsvLightForm {
 
     $progress = New-Object System.Windows.Forms.ProgressBar
     $progress.Name = "progress"
-    $progress.Location = New-Object System.Drawing.Point(16, 242)
+    $progress.Location = New-Object System.Drawing.Point(16, 258)
     $progress.Size = New-Object System.Drawing.Size(708, 22)
     $progress.Minimum = 0
     $progress.Maximum = 100
     $form.Controls.Add($progress)
 
-    $lblStatus = New-LightLabel -Text "待機中" -X 16 -Y 270 -W 708 -H 22
+    $lblStatus = New-LightLabel -Text "待機中" -X 16 -Y 286 -W 708 -H 22
     $lblStatus.Name = "lblStatus"
     $form.Controls.Add($lblStatus)
 
     $txtLog = New-Object System.Windows.Forms.TextBox
     $txtLog.Name = "txtLog"
-    $txtLog.Location = New-Object System.Drawing.Point(16, 298)
-    $txtLog.Size = New-Object System.Drawing.Size(708, 284)
+    $txtLog.Location = New-Object System.Drawing.Point(16, 314)
+    $txtLog.Size = New-Object System.Drawing.Size(708, 268)
     $txtLog.Multiline = $true
     $txtLog.ScrollBars = "Vertical"
     $txtLog.ReadOnly = $true
