@@ -33,3 +33,10 @@ GUI の各「?」ボタンからも、以下の公式リンクをそのままブ
 - **Node.js 公式**: https://nodejs.org/
 - **@mermaid-js/mermaid-cli 公式**: https://github.com/mermaid-js/mermaid-cli
 - 導入コマンド: `npm install -g @mermaid-js/mermaid-cli`（導入後は `%APPDATA%\npm\mmdc.cmd` が自動検出されます）
+
+## Excel 画像上の重なり図形取り込み（ハイブリッド方式）
+
+`excel_to_csv_v10.ps1` と `excel_to_md.ps1` は、画像の上に描かれた打ち消し線・枠・吹き出しなどの図形を自動で検出し、次のように取り込みます。
+- **重なりなし**：元の画像をそのまま高速に出力（`合成方式 = 元画像`）
+- **重なりあり**：重なりがある画像だけ Excel COM の `CopyPicture` で見た目どおりに再現（`COM完全再現`）。Excel が使えない環境では C# 描画へ自動フォールバック（`C#合成`）
+- **記録**：`images_index.csv`（13列）に `重なり図形数`・`重なり図形概要`・`合成方式` を記録し、PDF のしおりにも反映します。

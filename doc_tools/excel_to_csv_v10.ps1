@@ -2511,6 +2511,7 @@ using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
 using System.Text;
 // ===================== PDF 1.4 しおり付き multi-up 出力 (NotebookLM 向け) =====================
 public class ExcelImgPdfOptions {
@@ -2569,6 +2570,17 @@ public class ExcelImgItem {
     public string MediaPath;
     public string PdfFileName;
     public int PdfPage;
+
+    // 画像の上に重なった図形
+    public int OverlayShapeCount;
+    public string OverlaySummary = "";
+    public string CaptureMode = "元画像";
+    public string WorkbookPath = "";
+    public double BoxL, BoxT, BoxW, BoxH;
+    public double UnionL, UnionT, UnionR, UnionB;
+    public int JpegQuality = 80;
+    public int MaxWidthPx = 0;
+    public List<ExcelOverlayShape> Overlays = new List<ExcelOverlayShape>();
 }
 
 public class ExcelImgPdfWriter {
@@ -2602,6 +2614,7 @@ public class ExcelImgPdfWriter {
     public static string FrameCaption(ExcelImgItem f) {
         string s = f.ImgId == null ? "" : f.ImgId;
         if (!string.IsNullOrEmpty(f.CellRange)) s += " | " + ToAscii(f.CellRange);
+        if (f.OverlayShapeCount > 0) s += " | overlay:" + f.OverlayShapeCount.ToString(CultureInfo.InvariantCulture) + " " + ToAscii(f.CaptureMode == "COM完全再現" ? "COM" : (f.CaptureMode == "C#合成" ? "C#" : "raw"));
         return s;
     }
 
@@ -2609,6 +2622,10 @@ public class ExcelImgPdfWriter {
     public static string BookmarkTitle(ExcelImgItem f) {
         string s = (f.ImgId == null ? "" : f.ImgId) + " | " + (f.SourceFile == null ? "" : f.SourceFile) + " | " + (f.SheetName == null ? "" : f.SheetName);
         if (!string.IsNullOrEmpty(f.CellRange)) s += " (" + f.CellRange + ")";
+        if (f.OverlayShapeCount > 0) {
+            s += " | 重なり図形" + f.OverlayShapeCount.ToString(CultureInfo.InvariantCulture) + ": " + (f.OverlaySummary ?? "");
+            s += " | 合成方式: " + (f.CaptureMode ?? "");
+        }
         return s;
     }
 
@@ -3177,6 +3194,9 @@ public class ExcelImagePdfExporter {
         string[] lines = block.Split('\n');
         bool inShape = false;
         int colImg = -1, colId = -1, colName = -1, colStart = -1, colEnd = -1, colAlt = -1;
+        List<SheetShapeRec> sheetShapes = new List<SheetShapeRec>();
+        List<SheetShapeRec> finishedShapes = new List<SheetShapeRec>();
+        int colKind = -1, colPreset = -1, colVis = -1, colLeft = -1, colTop = -1, colW = -1, colH = -1, colText = -1, colStrike = -1, colFill = -1, colLine = -1, colArrow = -1, colFlip = -1, colTipX = -1, colTipY = -1;
         StringBuilder outSb = new StringBuilder();
         for (int li = 0; li < lines.Length; li++) {
             string raw = lines[li];
@@ -3187,6 +3207,7 @@ public class ExcelImagePdfExporter {
             string outLine = line;
 
             if (trimmed == "[図形・画像]" || trimmed == "### 図形・画像") {
+                if (sheetShapes.Count > 0) { finishedShapes.AddRange(sheetShapes); sheetShapes = new List<SheetShapeRec>(); }
                 inShape = true;
                 colImg = -1;
             } else if (inShape && (trimmed.StartsWith("[", StringComparison.Ordinal) || trimmed.StartsWith("###", StringComparison.Ordinal) || (trimmed.StartsWith(fence, StringComparison.Ordinal) && colImg >= 0))) {
@@ -3199,8 +3220,41 @@ public class ExcelImagePdfExporter {
                 colStart = h.IndexOf("開始セル");
                 colEnd = h.IndexOf("終了セル");
                 colAlt = h.IndexOf("代替テキスト");
+                colKind = h.IndexOf("種類");
+                colPreset = h.IndexOf("オートシェイプ種別");
+                colVis = h.IndexOf("表示状態");
+                colLeft = h.IndexOf("左pt");
+                colTop = h.IndexOf("上pt");
+                colW = h.IndexOf("幅pt");
+                colH = h.IndexOf("高さpt");
+                colText = h.IndexOf("テキスト");
+                colStrike = h.IndexOf("取り消し線");
+                colFill = h.IndexOf("塗りつぶし色");
+                colLine = h.IndexOf("枠線色");
+                colArrow = h.IndexOf("コネクタ矢印");
+                colFlip = h.IndexOf("反転");
+                colTipX = h.IndexOf("吹き出し先端X_pt");
+                colTipY = h.IndexOf("吹き出し先端Y_pt");
             } else if (inShape && colImg >= 0 && trimmed.Length > 0) {
                 List<string> f = ParseCsvLine(line);
+                SheetShapeRec rec = new SheetShapeRec();
+                rec.Kind = Field(f, colKind);
+                rec.Preset = Field(f, colPreset);
+                rec.Visible = Field(f, colVis);
+                rec.Text = Field(f, colText);
+                rec.Strike = Field(f, colStrike);
+                rec.Fill = Field(f, colFill);
+                rec.LineColor = Field(f, colLine);
+                rec.Arrows = Field(f, colArrow);
+                rec.Flip = Field(f, colFlip);
+                rec.Media = Field(f, colImg);
+                rec.L = FieldD(f, colLeft);
+                rec.T = FieldD(f, colTop);
+                rec.W = FieldD(f, colW);
+                rec.H = FieldD(f, colH);
+                rec.TipX = FieldDN(f, colTipX);
+                rec.TipY = FieldDN(f, colTipY);
+                sheetShapes.Add(rec);
                 if (colImg < f.Count && IsMediaRef(f[colImg])) {
                     string media = f[colImg].Trim();
                     try {
@@ -3226,7 +3280,12 @@ public class ExcelImagePdfExporter {
                         item.CellRange = (ec.Length > 0 && ec != sc) ? (sc.Length > 0 ? sc + ":" + ec : ec) : sc;
                         item.AltText = (colAlt >= 0 && colAlt < f.Count) ? f[colAlt] : "";
                         item.MediaPath = media;
+                        item.WorkbookPath = workbookPath;
+                        item.BoxL = rec.L; item.BoxT = rec.T; item.BoxW = rec.W; item.BoxH = rec.H;
+                        item.JpegQuality = jpegQuality; item.MaxWidthPx = maxWidthPx;
+                        item.CaptureMode = "元画像";
                         items.Add(item);
+                        rec.ItemIndex = items.Count - 1;
                         f[colImg] = item.ImgId + " (" + media + ")";
                         outLine = JoinCsv(f);
                     } catch (Exception ex) {
@@ -3239,7 +3298,181 @@ public class ExcelImagePdfExporter {
             if (hasCr) outSb.Append('\r');
             if (!isLast) outSb.Append('\n');
         }
+        finishedShapes.AddRange(sheetShapes);
+        DetectOverlaps(finishedShapes);
         return outSb.ToString();
+    }
+
+    private class SheetShapeRec {
+        public string Kind = "";
+        public string Preset = "";
+        public string Visible = "";
+        public string Text = "";
+        public string Strike = "";
+        public string Fill = "";
+        public string LineColor = "";
+        public string Arrows = "";
+        public string Flip = "";
+        public string Media = "";
+        public double L, T, W, H;
+        public double TipX = double.NaN;
+        public double TipY = double.NaN;
+        public int ItemIndex = -1;
+    }
+
+    private static string Field(List<string> f, int col) {
+        if (col < 0 || col >= f.Count) return "";
+        return f[col] == null ? "" : f[col].Trim();
+    }
+
+    private static double FieldD(List<string> f, int col) {
+        double v;
+        if (double.TryParse(Field(f, col), NumberStyles.Float, CultureInfo.InvariantCulture, out v)) return v;
+        return 0;
+    }
+
+    private static double FieldDN(List<string> f, int col) {
+        double v;
+        if (double.TryParse(Field(f, col), NumberStyles.Float, CultureInfo.InvariantCulture, out v)) return v;
+        return double.NaN;
+    }
+
+    // 画像の矩形と図形の矩形が重なるか（1pt の許容つき。細い線は太さを最低 2pt に広げて判定）
+    private static bool OverlapsImage(ExcelImgItem img, SheetShapeRec s) {
+        const double tol = 1.0;
+        const double minThick = 2.0;
+        double sl = s.L, st = s.T, sw = Math.Abs(s.W), sh = Math.Abs(s.H);
+        if (s.W < 0) sl += s.W;
+        if (s.H < 0) st += s.H;
+        if (sw < minThick) { sl -= (minThick - sw) / 2.0; sw = minThick; }
+        if (sh < minThick) { st -= (minThick - sh) / 2.0; sh = minThick; }
+        double il = img.BoxL - tol, it = img.BoxT - tol;
+        double ir = img.BoxL + Math.Abs(img.BoxW) + tol, ib = img.BoxT + Math.Abs(img.BoxH) + tol;
+        if (img.BoxW <= 0 || img.BoxH <= 0) return false;
+        return sl < ir && il < sl + sw && st < ib && it < st + sh;
+    }
+
+    private void DetectOverlaps(List<SheetShapeRec> shapes) {
+        foreach (SheetShapeRec pic in shapes) {
+            if (pic.ItemIndex < 0) continue;
+            ExcelImgItem img = items[pic.ItemIndex];
+            List<ExcelOverlayShape> hits = new List<ExcelOverlayShape>();
+            double ul = img.BoxL, ut = img.BoxT, ur = img.BoxL + img.BoxW, ub = img.BoxT + img.BoxH;
+            foreach (SheetShapeRec s in shapes) {
+                if (s.ItemIndex == pic.ItemIndex && s.Media.Length > 0) continue;
+                if (s.Kind == "画像" || s.Kind == "グループ") continue;
+                if (s.Media.Length > 0) continue;
+                if (s.Visible == "非表示") continue;
+                if (!OverlapsImage(img, s)) continue;
+                ExcelOverlayShape o = new ExcelOverlayShape();
+                o.Kind = s.Kind; o.Preset = s.Preset; o.Text = s.Text; o.Strike = s.Strike;
+                o.Fill = s.Fill; o.LineColor = s.LineColor; o.Arrows = s.Arrows; o.Flip = s.Flip;
+                o.L = s.L; o.T = s.T; o.W = s.W; o.H = s.H; o.TipX = s.TipX; o.TipY = s.TipY;
+                hits.Add(o);
+                ul = Math.Min(ul, s.L); ut = Math.Min(ut, s.T);
+                ur = Math.Max(ur, s.L + Math.Abs(s.W)); ub = Math.Max(ub, s.T + Math.Abs(s.H));
+                if (!double.IsNaN(s.TipX) && !double.IsNaN(s.TipY)) {
+                    ul = Math.Min(ul, s.TipX); ur = Math.Max(ur, s.TipX);
+                    ut = Math.Min(ut, s.TipY); ub = Math.Max(ub, s.TipY);
+                }
+            }
+            img.Overlays = hits;
+            img.OverlayShapeCount = hits.Count;
+            List<string> parts = hits.Select(h => h.SummaryText()).ToList();
+            img.OverlaySummary = string.Join("; ", parts.ToArray());
+            img.CaptureMode = "元画像";
+            img.UnionL = ul - 4; img.UnionT = ut - 4; img.UnionR = ur + 4; img.UnionB = ub + 4;
+        }
+    }
+
+    public int ItemCount { get { return items.Count; } }
+
+    public int PendingOverlayCount {
+        get { return items.Count(it => it.OverlayShapeCount > 0 && it.CaptureMode == "元画像"); }
+    }
+
+    public bool NeedsComCapture(int i) {
+        ExcelImgItem it = items[i];
+        return it.OverlayShapeCount > 0 && it.CaptureMode == "元画像";
+    }
+
+    public string GetItemWorkbook(int i) { return items[i].WorkbookPath ?? ""; }
+    public string GetItemSheet(int i) { return items[i].SheetName ?? ""; }
+    public double[] GetItemUnion(int i) {
+        ExcelImgItem it = items[i];
+        return new double[] { it.UnionL, it.UnionT, it.UnionR, it.UnionB };
+    }
+    public double[] GetItemBox(int i) {
+        ExcelImgItem it = items[i];
+        return new double[] { it.BoxL, it.BoxT, it.BoxW, it.BoxH };
+    }
+
+    private void ReplaceJpeg(ExcelImgItem it, Bitmap bmp) {
+        ExcelImgItem tmp = ExcelImgPdfWriter.MakeImgItem(bmp, it.JpegQuality, it.MaxWidthPx);
+        it.Jpeg = tmp.Jpeg;
+        it.Width = tmp.Width;
+        it.Height = tmp.Height;
+    }
+
+    // Excel COM の CopyPicture で得た画像（切り出し済み）を採用する
+    public bool SetComImage(int i, byte[] imageBytes) {
+        if (imageBytes == null || imageBytes.Length == 0) return false;
+        ExcelImgItem it = items[i];
+        try {
+            using (Bitmap bmp = LoadBitmap(imageBytes)) {
+                if (bmp.Width < 2 || bmp.Height < 2) return false;
+                if (IsNearlyBlank(bmp)) {
+                    log.Append("[WARN:画像PDF] " + it.ImgId + " : COM の画像が白紙のため C# 合成へ切り替えます\r\n");
+                    return false;
+                }
+                ReplaceJpeg(it, bmp);
+            }
+            it.CaptureMode = "COM完全再現";
+            return true;
+        } catch (Exception ex) {
+            log.Append("[WARN:画像PDF] " + it.ImgId + " : COM の画像を取り込めませんでした (" + ex.Message + ")\r\n");
+            return false;
+        }
+    }
+
+    private static bool IsNearlyBlank(Bitmap bmp) {
+        int stepX = Math.Max(1, bmp.Width / 200);
+        int stepY = Math.Max(1, bmp.Height / 200);
+        for (int y = 0; y < bmp.Height; y += stepY) {
+            for (int x = 0; x < bmp.Width; x += stepX) {
+                Color c = bmp.GetPixel(x, y);
+                if (c.R < 235 || c.G < 235 || c.B < 235) return false;
+            }
+        }
+        return true;
+    }
+
+    // COM で再現できなかった重なり画像を C# で合成する
+    public int FinishOverlaysWithCSharp() {
+        int n = 0;
+        foreach (ExcelImgItem it in items) {
+            if (it.OverlayShapeCount <= 0 || it.CaptureMode != "元画像") continue;
+            try {
+                byte[] data = ReadZipEntry(it.WorkbookPath, it.MediaPath);
+                if (data == null) throw new FileNotFoundException(it.MediaPath);
+                using (Bitmap src = LoadBitmap(data))
+                using (Bitmap drawn = ExcelOverlayRenderer.Render(src, it.BoxL, it.BoxT, it.BoxW, it.BoxH, it.Overlays)) {
+                    ReplaceJpeg(it, drawn);
+                }
+                it.CaptureMode = "C#合成";
+                n++;
+            } catch (Exception ex) {
+                log.Append("[WARN:画像PDF] " + it.ImgId + " : 重なり図形の合成に失敗したため元画像のままにします (" + ex.Message + ")\r\n");
+            }
+        }
+        return n;
+    }
+
+    public string OverlayReport() {
+        int com = items.Count(it => it.CaptureMode == "COM完全再現");
+        int cs = items.Count(it => it.CaptureMode == "C#合成");
+        int ov = items.Count(it => it.OverlayShapeCount > 0);
+        return "重なり図形あり " + ov + " 件 (COM完全再現 " + com + " / C#合成 " + cs + ")";
     }
 
     public string[] WriteOutputs(string outDir, string prefix, ExcelImgPdfOptions opt) {
@@ -3251,20 +3484,363 @@ public class ExcelImagePdfExporter {
         pdfFiles.AddRange(written);
 
         StringBuilder csv = new StringBuilder();
-        csv.Append("画像ID,元ファイル,シート名,図形ID,図形名,位置,代替テキスト,元メディアパス,PDFファイル名,PDFページ\r\n");
+        csv.Append("画像ID,元ファイル,シート名,図形ID,図形名,位置,代替テキスト,元メディアパス,PDFファイル名,PDFページ,重なり図形数,重なり図形概要,合成方式\r\n");
         foreach (ExcelImgItem it in items) {
             csv.Append(CsvField(it.ImgId) + "," + CsvField(it.SourceFile) + "," + CsvField(it.SheetName) + "," + CsvField(it.ShapeId) + "," +
                 CsvField(it.ShapeName) + "," + CsvField(it.CellRange) + "," + CsvField(it.AltText) + "," + CsvField(it.MediaPath) + "," +
-                CsvField(it.PdfFileName) + "," + (it.PdfPage > 0 ? it.PdfPage.ToString(CultureInfo.InvariantCulture) : "") + "\r\n");
+                CsvField(it.PdfFileName) + "," + (it.PdfPage > 0 ? it.PdfPage.ToString(CultureInfo.InvariantCulture) : "") + "," +
+                it.OverlayShapeCount.ToString(CultureInfo.InvariantCulture) + "," + CsvField(it.OverlaySummary ?? "") + "," + CsvField(string.IsNullOrEmpty(it.CaptureMode) ? "元画像" : it.CaptureMode) + "\r\n");
         }
         indexPath = Path.Combine(outDir, (prefix == null ? "" : prefix) + "images_index.csv");
         File.WriteAllText(indexPath, csv.ToString(), new UTF8Encoding(true));
         return pdfFiles.ToArray();
     }
 }
+
+// ===================== 画像の上に重なった図形（取り消し線・枠・矢印・吹き出し等）の検出と合成 =====================
+public class ExcelOverlayShape {
+    public string Kind = "";
+    public string Preset = "";
+    public string Text = "";
+    public string Strike = "";
+    public string Fill = "";
+    public string LineColor = "";
+    public string Arrows = "";
+    public string Flip = "";
+    public double L;
+    public double T;
+    public double W;
+    public double H;
+    public double TipX = double.NaN;
+    public double TipY = double.NaN;
+
+    public bool IsLine {
+        get {
+            string p = Preset == null ? "" : Preset.ToLowerInvariant();
+            if (Kind == "コネクタ") return true;
+            if (p == "line" || p == "straightconnector1" || p.StartsWith("bentconnector", StringComparison.Ordinal) || p.StartsWith("curvedconnector", StringComparison.Ordinal)) return true;
+            return false;
+        }
+    }
+
+    public string SummaryText() {
+        string t = Text == null ? "" : Text.Replace("\r", " ").Replace("\n", " ").Trim();
+        if (t.Length > 30) t = t.Substring(0, 30) + "…";
+        string p = Preset == null ? "" : Preset.ToLowerInvariant();
+        if (IsLine) {
+            string col = string.IsNullOrEmpty(LineColor) || LineColor == "なし" ? "" : LineColor;
+            string s = "線" + (col.Length > 0 ? "(" + col + ")" : "");
+            if (!string.IsNullOrEmpty(Arrows)) s += "[矢印]";
+            return s;
+        }
+        string label;
+        if (p.IndexOf("callout", StringComparison.Ordinal) >= 0) label = "吹き出し";
+        else if (Kind == "テキストボックス") label = "テキストボックス";
+        else if (p == "rect") label = "四角形";
+        else if (p == "roundrect") label = "角丸四角形";
+        else if (p == "ellipse") label = "楕円";
+        else if (Kind == "グラフ等") label = "グラフ等";
+        else label = string.IsNullOrEmpty(Kind) ? "図形" : Kind;
+        string res = label;
+        if (t.Length > 0) res += "「" + t + "」";
+        if (!string.IsNullOrEmpty(LineColor) && LineColor != "なし" && t.Length == 0) res += "(" + LineColor + ")";
+        if (Strike != null && Strike.Length > 0 && Strike != "なし") res += "[取り消し線]";
+        return res;
+    }
+}
+
+public static class ExcelOverlayRenderer {
+    public static Color ParseColorLabel(string label, Color fallback) {
+        if (string.IsNullOrEmpty(label)) return fallback;
+        int h = label.IndexOf('#');
+        if (h < 0 || h + 7 > label.Length) return fallback;
+        try {
+            int r = Convert.ToInt32(label.Substring(h + 1, 2), 16);
+            int g = Convert.ToInt32(label.Substring(h + 3, 2), 16);
+            int b = Convert.ToInt32(label.Substring(h + 5, 2), 16);
+            return Color.FromArgb(r, g, b);
+        } catch {
+            return fallback;
+        }
+    }
+
+    // 元画像の上に重なり図形を描き込む（Excel が無い環境向けの近似合成）
+    public static Bitmap Render(Bitmap src, double imgL, double imgT, double imgW, double imgH, List<ExcelOverlayShape> shapes) {
+        Bitmap bmp = new Bitmap(Math.Max(1, src.Width), Math.Max(1, src.Height), PixelFormat.Format24bppRgb);
+        double sx = imgW > 0 ? bmp.Width / imgW : 1.0;
+        double sy = imgH > 0 ? bmp.Height / imgH : 1.0;
+        using (Graphics g = Graphics.FromImage(bmp)) {
+            g.Clear(Color.White);
+            g.DrawImage(src, new Rectangle(0, 0, bmp.Width, bmp.Height), 0, 0, src.Width, src.Height, GraphicsUnit.Pixel);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
+            if (shapes == null) return bmp;
+            foreach (ExcelOverlayShape s in shapes) {
+                try {
+                    DrawShape(g, s, imgL, imgT, sx, sy, bmp.Width);
+                } catch {
+                }
+            }
+        }
+        return bmp;
+    }
+
+    private static void DrawShape(Graphics g, ExcelOverlayShape s, double imgL, double imgT, double sx, double sy, int bmpW) {
+        float x = (float)((s.L - imgL) * sx);
+        float y = (float)((s.T - imgT) * sy);
+        float w = (float)(Math.Max(0, s.W) * sx);
+        float h = (float)(Math.Max(0, s.H) * sy);
+        float stroke = (float)Math.Max(2.0, 1.5 * (sx + sy) / 2.0);
+        Color lineCol = ParseColorLabel(s.LineColor, Color.FromArgb(64, 64, 64));
+        bool noLine = s.LineColor == "なし";
+        if (s.IsLine) {
+            bool fh = s.Flip != null && s.Flip.IndexOf("水平", StringComparison.Ordinal) >= 0;
+            bool fv = s.Flip != null && s.Flip.IndexOf("垂直", StringComparison.Ordinal) >= 0;
+            float x1 = fh ? x + w : x;
+            float y1 = fv ? y + h : y;
+            float x2 = fh ? x : x + w;
+            float y2 = fv ? y : y + h;
+            if (s.LineColor == null || s.LineColor.Length == 0) lineCol = Color.Black;
+            using (Pen pen = new Pen(lineCol, stroke)) {
+                pen.StartCap = LineCap.Flat;
+                pen.EndCap = LineCap.Flat;
+                string ar = s.Arrows == null ? "" : s.Arrows;
+                if (ar.IndexOf("始点", StringComparison.Ordinal) >= 0) pen.StartCap = LineCap.ArrowAnchor;
+                if (ar.IndexOf("終点", StringComparison.Ordinal) >= 0 || (ar.Length == 0 && (s.Preset ?? "").ToLowerInvariant().IndexOf("arrow", StringComparison.Ordinal) >= 0)) pen.EndCap = LineCap.ArrowAnchor;
+                g.DrawLine(pen, x1, y1, x2, y2);
+            }
+            return;
+        }
+        RectangleF rect = new RectangleF(x, y, Math.Max(1f, w), Math.Max(1f, h));
+        string p = (s.Preset ?? "").ToLowerInvariant();
+        bool ellipse = p == "ellipse" || p == "wedgeellipsecallout";
+        bool hasFill = !string.IsNullOrEmpty(s.Fill) && s.Fill != "なし";
+        if (hasFill) {
+            Color fc = ParseColorLabel(s.Fill, Color.White);
+            using (Brush br = new SolidBrush(Color.FromArgb(170, fc.R, fc.G, fc.B))) {
+                if (ellipse) g.FillEllipse(br, rect); else g.FillRectangle(br, rect);
+            }
+        }
+        bool isTextBox = s.Kind == "テキストボックス";
+        if (!noLine && (!isTextBox || !string.IsNullOrEmpty(s.LineColor))) {
+            using (Pen pen = new Pen(lineCol, Math.Max(1.5f, stroke * 0.75f))) {
+                if (ellipse) g.DrawEllipse(pen, rect); else g.DrawRectangle(pen, rect.X, rect.Y, rect.Width, rect.Height);
+            }
+        }
+        if (p.IndexOf("callout", StringComparison.Ordinal) >= 0 && !double.IsNaN(s.TipX) && !double.IsNaN(s.TipY)) {
+            float tx = (float)((s.TipX - imgL) * sx);
+            float ty = (float)((s.TipY - imgT) * sy);
+            float cx = rect.X + rect.Width / 2f;
+            float cy = rect.Y + rect.Height / 2f;
+            float ex = Math.Max(rect.Left, Math.Min(rect.Right, tx));
+            float ey = Math.Max(rect.Top, Math.Min(rect.Bottom, ty));
+            if (Math.Abs(tx - cx) > rect.Width / 2f || Math.Abs(ty - cy) > rect.Height / 2f) {
+                using (Pen pen = new Pen(noLine ? lineCol : lineCol, Math.Max(1.5f, stroke * 0.75f))) {
+                    g.DrawLine(pen, ex, ey, tx, ty);
+                }
+            }
+        }
+        string text = s.Text == null ? "" : s.Text.Replace("\r", "").Trim();
+        if (text.Length > 0) {
+            float size = Math.Max(7f, Math.Min(rect.Height * 0.45f, bmpW / 40f));
+            FontStyle fs = FontStyle.Regular;
+            if (s.Strike != null && s.Strike.Length > 0 && s.Strike != "なし") fs |= FontStyle.Strikeout;
+            Font font = null;
+            try { font = new Font("Meiryo", size, fs, GraphicsUnit.Pixel); } catch { font = new Font(FontFamily.GenericSansSerif, size, fs, GraphicsUnit.Pixel); }
+            using (font)
+            using (Brush tb = new SolidBrush(Color.Black))
+            using (StringFormat sf = new StringFormat()) {
+                sf.Alignment = isTextBox ? StringAlignment.Near : StringAlignment.Center;
+                sf.LineAlignment = isTextBox ? StringAlignment.Near : StringAlignment.Center;
+                g.DrawString(text, font, tb, rect, sf);
+            }
+        }
+    }
+}
 "@
 
 Add-Type -TypeDefinition $excelImgPdfCs -Language CSharp -ReferencedAssemblies @("System.Drawing", "System.IO.Compression", "System.IO.Compression.FileSystem")
+
+# ===== 画像の上に重なった図形の合成（ハイブリッド: Excel COM CopyPicture → 失敗時 C# 合成） =====
+function Get-OverlayCoverRange {
+    param($Worksheet, [double]$L, [double]$T, [double]$R, [double]$B)
+    if ($L -lt 0) { $L = 0 }
+    if ($T -lt 0) { $T = 0 }
+    $colStartIdx = 1
+    while ($colStartIdx -lt 16384) {
+        $cell = $Worksheet.Cells.Item(1, $colStartIdx)
+        if (([double]$cell.Left + [double]$cell.Width) -gt $L + 0.01) { break }
+        $colStartIdx++
+    }
+    $colEndIdx = $colStartIdx
+    while ($colEndIdx -lt 16384) {
+        $cell = $Worksheet.Cells.Item(1, $colEndIdx)
+        if (([double]$cell.Left + [double]$cell.Width) -ge $R - 0.01) { break }
+        $colEndIdx++
+    }
+    $rowStartIdx = 1
+    while ($rowStartIdx -lt 1048576) {
+        $cell = $Worksheet.Cells.Item($rowStartIdx, 1)
+        if (([double]$cell.Top + [double]$cell.Height) -gt $T + 0.01) { break }
+        $rowStartIdx++
+    }
+    $rowEndIdx = $rowStartIdx
+    while ($rowEndIdx -lt 1048576) {
+        $cell = $Worksheet.Cells.Item($rowEndIdx, 1)
+        if (([double]$cell.Top + [double]$cell.Height) -ge $B - 0.01) { break }
+        $rowEndIdx++
+    }
+    return ,($Worksheet.Range($Worksheet.Cells.Item($rowStartIdx, $colStartIdx), $Worksheet.Cells.Item($rowEndIdx, $colEndIdx)))
+}
+
+function Get-OverlayClipboardImage {
+    for ($k = 0; $k -lt 12; $k++) {
+        Start-Sleep -Milliseconds 120
+        try {
+            if ([System.Windows.Forms.Clipboard]::ContainsImage()) {
+                $img = [System.Windows.Forms.Clipboard]::GetImage()
+                if ($null -ne $img) { return $img }
+            }
+        } catch { }
+    }
+    return $null
+}
+
+function Copy-OverlayRangeBitmap {
+    param($Worksheet, $Range)
+    try { $Worksheet.Activate() | Out-Null } catch { }
+    try { [System.Windows.Forms.Clipboard]::Clear() } catch { }
+    $Range.CopyPicture(1, 2) | Out-Null
+    $img = Get-OverlayClipboardImage
+    if ($null -eq $img) {
+        # 再試行（画面表示の見た目で取り直す）
+        try { [System.Windows.Forms.Clipboard]::Clear() } catch { }
+        try { $Range.CopyPicture(1, 2) | Out-Null } catch { }
+        $img = Get-OverlayClipboardImage
+    }
+    return $img
+}
+
+function Convert-OverlayCropToPngBytes {
+    param($Image, $Range, [double[]]$Union)
+    $rl = [double]$Range.Left
+    $rt = [double]$Range.Top
+    $rw = [double]$Range.Width
+    $rh = [double]$Range.Height
+    if ($rw -le 0 -or $rh -le 0) { return $null }
+    $sx = [double]$Image.Width / $rw
+    $sy = [double]$Image.Height / $rh
+    $x0 = [int][Math]::Floor(($Union[0] - $rl) * $sx)
+    $y0 = [int][Math]::Floor(($Union[1] - $rt) * $sy)
+    $x1 = [int][Math]::Ceiling(($Union[2] - $rl) * $sx)
+    $y1 = [int][Math]::Ceiling(($Union[3] - $rt) * $sy)
+    if ($x0 -lt 0) { $x0 = 0 }
+    if ($y0 -lt 0) { $y0 = 0 }
+    if ($x1 -gt $Image.Width) { $x1 = $Image.Width }
+    if ($y1 -gt $Image.Height) { $y1 = $Image.Height }
+    $cw = $x1 - $x0
+    $ch = $y1 - $y0
+    if ($cw -lt 2 -or $ch -lt 2) { return $null }
+    $crop = New-Object System.Drawing.Bitmap($cw, $ch, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+    try {
+        $g = [System.Drawing.Graphics]::FromImage($crop)
+        try {
+            $g.Clear([System.Drawing.Color]::White)
+            $g.DrawImage($Image, (New-Object System.Drawing.Rectangle(0, 0, $cw, $ch)), (New-Object System.Drawing.Rectangle($x0, $y0, $cw, $ch)), [System.Drawing.GraphicsUnit]::Pixel)
+        } finally { $g.Dispose() }
+        $ms = New-Object System.IO.MemoryStream
+        try {
+            $crop.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+            return $ms.ToArray()
+        } finally { $ms.Dispose() }
+    } finally { $crop.Dispose() }
+}
+
+function Invoke-ExcelImageOverlayCapture {
+    param($Exporter, [string]$LogPath, $LogEncoding)
+    if ($null -eq $Exporter) { return }
+    $pending = [int]$Exporter.PendingOverlayCount
+    if ($pending -le 0) { return }
+    $forceCs = ($env:DOC_TOOLS_OVERLAY_FORCE_CSHARP -eq "1")
+    $excelApp = $null
+    $books = @{}
+    $comCount = 0
+    $excelStarted = $false
+    $script:OverlayComError = $null
+    if (-not $forceCs) {
+        try {
+            $excelApp = New-Object -ComObject Excel.Application -ErrorAction Stop
+            $excelStarted = $true
+            $excelApp.Visible = $false
+            $excelApp.DisplayAlerts = $false
+            # ScreenUpdating を止めると CopyPicture が白紙になるため、止めない
+            try { $excelApp.ScreenUpdating = $true } catch { }
+        } catch {
+            $excelApp = $null
+        }
+    }
+    try {
+        if ($null -ne $excelApp) {
+            $n = [int]$Exporter.ItemCount
+            for ($i = 0; $i -lt $n; $i++) {
+                if (-not $Exporter.NeedsComCapture($i)) { continue }
+                $wbObj = $null
+                $clip = $null
+                try {
+                    $wbPath = [string]$Exporter.GetItemWorkbook($i)
+                    if (-not $books.ContainsKey($wbPath)) {
+                        $books[$wbPath] = $excelApp.Workbooks.Open($wbPath, 0, $true)
+                    }
+                    $wbObj = $books[$wbPath]
+                    $ws = $wbObj.Worksheets.Item([string]$Exporter.GetItemSheet($i))
+                    $union = [double[]]$Exporter.GetItemUnion($i)
+                    $range = Get-OverlayCoverRange -Worksheet $ws -L $union[0] -T $union[1] -R $union[2] -B $union[3]
+                    if ($range -is [System.Array]) { $range = $range[$range.Length - 1] }
+                    $clip = Copy-OverlayRangeBitmap -Worksheet $ws -Range $range
+                    if ($null -eq $clip) { continue }
+                    $png = Convert-OverlayCropToPngBytes -Image $clip -Range $range -Union $union
+                    if ($null -ne $png -and $Exporter.SetComImage($i, [byte[]]$png)) { $comCount++ }
+                } catch {
+                    $script:OverlayComError = $_.Exception.Message
+                    # COM で再現できない画像は後で C# 合成へ回す
+                } finally {
+                    if ($null -ne $clip) { $clip.Dispose() }
+                    foreach ($comObj in @($range, $ws)) {
+                        if ($null -ne $comObj -and [System.Runtime.InteropServices.Marshal]::IsComObject($comObj)) {
+                            try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($comObj) } catch { }
+                        }
+                    }
+                    $range = $null
+                    $ws = $null
+                }
+            }
+        }
+    } finally {
+        foreach ($b in @($books.Values)) {
+            try { $b.Close($false) } catch { }
+            try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($b) } catch { }
+        }
+        if ($null -ne $excelApp) {
+            try { $excelApp.CutCopyMode = $false } catch { }
+            try { $excelApp.Quit() } catch { }
+            try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($excelApp) } catch { }
+            $excelApp = $null
+        }
+        [GC]::Collect()
+        [GC]::WaitForPendingFinalizers()
+        try { [System.Windows.Forms.Clipboard]::Clear() } catch { }
+    }
+    $csCount = [int]$Exporter.FinishOverlaysWithCSharp()
+    if ($LogPath -and $script:OverlayComError) {
+        $enc2 = if ($LogEncoding) { $LogEncoding } else { New-Object System.Text.UTF8Encoding($false) }
+        [System.IO.File]::AppendAllText($LogPath, "[WARN:画像PDF] COM 再現できなかったため C# 合成へ切り替えました: " + $script:OverlayComError + "`r`n", $enc2)
+    }
+    if ($LogPath) {
+        $enc = if ($LogEncoding) { $LogEncoding } else { New-Object System.Text.UTF8Encoding($false) }
+        $ts = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+        [System.IO.File]::AppendAllText($LogPath, "[$ts] [画像PDF] 重なり図形の合成: COM完全再現 $comCount 件 / C#合成 $csCount 件" + $(if ($forceCs) { " (C#合成を強制)" } elseif (-not $excelStarted) { " (Excel COM なし)" } else { "" }) + "`r`n", $enc)
+    }
+}
 
 
 $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
@@ -5167,6 +5743,7 @@ function Invoke-ExcelToCsv {
             if ($imgLog) { [System.IO.File]::AppendAllText($logOutPath, $imgLog, $utf8NoBom) }
             $pdfList = @()
             if ($script:ImgPdfExporter.ImageCount -gt 0) {
+                try { Invoke-ExcelImageOverlayCapture -Exporter $script:ImgPdfExporter -LogPath $logOutPath -LogEncoding $utf8NoBom } catch { }
                 $pdfList = @($script:ImgPdfExporter.WriteOutputs($OutDir, $Prefix, $ImgPdfOptions))
             }
             $pdfNames = (($pdfList | ForEach-Object { Split-Path -Leaf $_ }) -join ", ")
