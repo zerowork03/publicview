@@ -3142,7 +3142,10 @@ function Invoke-MdToPdfConvert {
 # ==============================================================================
 function Show-MdToPdfGui {
     [CmdletBinding()]
-    param()
+    param(
+        # 画面を表示せず、組み立て済みの Form を返す（レイアウト自動検証用）
+        [switch]$ReturnFormOnly
+    )
 
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
@@ -3153,117 +3156,193 @@ function Show-MdToPdfGui {
     $isBusy = @{ Running = $false }
 
     $form = New-Object System.Windows.Forms.Form
+    $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Font
     $form.Text = $script:AppTitle
-    $form.Size = New-Object System.Drawing.Size(780, 680)
-    $form.MinimumSize = New-Object System.Drawing.Size(740, 640)
     $form.StartPosition = 'CenterScreen'
     $form.Font = New-Object System.Drawing.Font('Yu Gothic UI', 9.5)
+    # 現在のフォント寸法を基準にして、指定サイズ (840x740) がフォント差で拡大されないようにする
+    $form.AutoScaleDimensions = $form.CurrentAutoScaleDimensions
+    $form.Size = New-Object System.Drawing.Size(840, 740)
+    $form.MinimumSize = New-Object System.Drawing.Size(780, 680)
+
+    $toolTip = New-Object System.Windows.Forms.ToolTip
+    $toolTip.AutoPopDelay = 20000
+    $toolTip.InitialDelay = 400
+    $toolTip.ReshowDelay = 200
+    $toolTip.ShowAlways = $true
 
     $tabs = New-Object System.Windows.Forms.TabControl
     $tabs.Dock = 'Fill'
     $form.Controls.Add($tabs)
 
     # --------------------------------------------------------------------------
+    # Layout helpers (TableLayoutPanel based: 参照... buttons never drift off-screen)
+    # --------------------------------------------------------------------------
+    $paleBlue = [System.Drawing.Color]::FromArgb(238, 246, 255)
+
+    $newRootLayout = {
+        param([int]$rowCount)
+        $t = New-Object System.Windows.Forms.TableLayoutPanel
+        $t.Dock = 'Fill'
+        $t.ColumnCount = 1
+        $t.RowCount = $rowCount
+        $t.Padding = New-Object System.Windows.Forms.Padding(6, 6, 6, 6)
+        [void]$t.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+        return $t
+    }
+    $addRowStyle = {
+        param($table, [string]$kind, [single]$value)
+        $st = if ($kind -eq 'Percent') { [System.Windows.Forms.SizeType]::Percent } else { [System.Windows.Forms.SizeType]::Absolute }
+        [void]$table.RowStyles.Add((New-Object System.Windows.Forms.RowStyle($st, $value)))
+    }
+    $newGuidePanel = {
+        param([string]$text)
+        $p = New-Object System.Windows.Forms.Panel
+        $p.Dock = 'Fill'
+        $p.BackColor = $paleBlue
+        $p.BorderStyle = 'FixedSingle'
+        $p.Margin = New-Object System.Windows.Forms.Padding(3, 2, 3, 4)
+        $l = New-Object System.Windows.Forms.Label
+        $l.Dock = 'Fill'
+        $l.Text = $text
+        $l.TextAlign = 'MiddleLeft'
+        $l.Padding = New-Object System.Windows.Forms.Padding(8, 2, 6, 2)
+        $l.BackColor = $paleBlue
+        $p.Controls.Add($l)
+        return $p
+    }
+    $newPathRow = {
+        # 4 columns: label (Absolute) | TextBox (Percent 100) | 参照... (Absolute 92) | ? (Absolute 34)
+        $p = New-Object System.Windows.Forms.TableLayoutPanel
+        $p.Dock = 'Fill'
+        $p.ColumnCount = 4
+        $p.RowCount = 1
+        $p.Margin = New-Object System.Windows.Forms.Padding(0)
+        [void]$p.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Absolute, 206)))
+        [void]$p.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+        [void]$p.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Absolute, 92)))
+        [void]$p.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Absolute, 34)))
+        [void]$p.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+        return $p
+    }
+    $newRowLabel = {
+        param([string]$text)
+        $l = New-Object System.Windows.Forms.Label
+        $l.Text = $text
+        $l.Dock = 'Fill'
+        $l.TextAlign = 'MiddleLeft'
+        $l.AutoEllipsis = $true
+        $l.Margin = New-Object System.Windows.Forms.Padding(4, 0, 4, 0)
+        return $l
+    }
+    $newBrowseButton = {
+        $b = New-Object System.Windows.Forms.Button
+        $b.Text = '参照...'
+        $b.Dock = 'Fill'
+        $b.Margin = New-Object System.Windows.Forms.Padding(4, 3, 3, 3)
+        $b.UseVisualStyleBackColor = $true
+        return $b
+    }
+    $newHintLabel = {
+        param([string]$text)
+        $l = New-Object System.Windows.Forms.Label
+        $l.Text = $text
+        $l.Dock = 'Fill'
+        $l.TextAlign = 'MiddleLeft'
+        $l.ForeColor = [System.Drawing.Color]::DimGray
+        $l.Font = New-Object System.Drawing.Font('Yu Gothic UI', 8.5)
+        $l.Margin = New-Object System.Windows.Forms.Padding(210, 0, 3, 0)
+        return $l
+    }
+    $placeInRow = {
+        param($row, $label, $textBox, $button, $helpButton)
+        $textBox.Dock = 'Fill'
+        $textBox.Margin = New-Object System.Windows.Forms.Padding(3, 5, 3, 3)
+        $row.Controls.Add($label, 0, 0)
+        $row.Controls.Add($textBox, 1, 0)
+        $row.Controls.Add($button, 2, 0)
+        if ($null -ne $helpButton) {
+            $helpButton.Dock = 'Fill'
+            $helpButton.Margin = New-Object System.Windows.Forms.Padding(1, 3, 3, 3)
+            $row.Controls.Add($helpButton, 3, 0)
+        }
+    }
+
+    # --------------------------------------------------------------------------
     # Tab 1: Markdown -> PDF
     # --------------------------------------------------------------------------
     $tabPdf = New-Object System.Windows.Forms.TabPage
     $tabPdf.Text = 'Markdown → しおり付き PDF 変換'
-    $tabPdf.Padding = New-Object System.Windows.Forms.Padding(10)
+    $tabPdf.Size = New-Object System.Drawing.Size(810, 680)
+    $tabPdf.UseVisualStyleBackColor = $true
     $tabs.TabPages.Add($tabPdf)
 
-    $y = 14
-    $lblInMd = New-Object System.Windows.Forms.Label
-    $lblInMd.Text = '入力 Markdown (.md):'
-    $lblInMd.Location = New-Object System.Drawing.Point(12, ($y + 4))
-    $lblInMd.Size = New-Object System.Drawing.Size(150, 22)
-    $tabPdf.Controls.Add($lblInMd)
+    $layPdf = & $newRootLayout 10
+    & $addRowStyle $layPdf 'Absolute' 54   # 0 guide
+    & $addRowStyle $layPdf 'Absolute' 34   # 1 input md
+    & $addRowStyle $layPdf 'Absolute' 34   # 2 output pdf
+    & $addRowStyle $layPdf 'Absolute' 34   # 3 browser
+    & $addRowStyle $layPdf 'Absolute' 20   # 4 browser hint
+    & $addRowStyle $layPdf 'Absolute' 34   # 5 mmdc
+    & $addRowStyle $layPdf 'Absolute' 20   # 6 mmdc hint
+    & $addRowStyle $layPdf 'Absolute' 212  # 7 options
+    & $addRowStyle $layPdf 'Absolute' 44   # 8 actions
+    & $addRowStyle $layPdf 'Percent' 100   # 9 log
+    $tabPdf.Controls.Add($layPdf)
 
+    $pnlGuidePdf = & $newGuidePanel 'Markdown (.md) を Windows 標準の Edge で PDF 化し、見出しから自動でしおりを付けます。
+まず『入力 Markdown』を「参照...」またはドラッグ＆ドロップで選んでください（Edge・Mermaid は通常そのままで OK です）。'
+    $layPdf.Controls.Add($pnlGuidePdf, 0, 0)
+
+    $rowInMd = & $newPathRow
+    $lblInMd = & $newRowLabel '入力 Markdown (.md):'
     $txtInMd = New-Object System.Windows.Forms.TextBox
-    $txtInMd.Location = New-Object System.Drawing.Point(168, $y)
-    $txtInMd.Size = New-Object System.Drawing.Size(470, 24)
-    $txtInMd.Anchor = 'Top, Left, Right'
     $txtInMd.AllowDrop = $true
     $txtInMd.Text = [string]$settings['InputMd']
-    $tabPdf.Controls.Add($txtInMd)
+    $btnInMd = & $newBrowseButton
+    & $placeInRow $rowInMd $lblInMd $txtInMd $btnInMd $null
+    $layPdf.Controls.Add($rowInMd, 0, 1)
 
-    $btnInMd = New-Object System.Windows.Forms.Button
-    $btnInMd.Text = '参照...'
-    $btnInMd.Location = New-Object System.Drawing.Point(646, ($y - 1))
-    $btnInMd.Size = New-Object System.Drawing.Size(85, 26)
-    $btnInMd.Anchor = 'Top, Right'
-    $tabPdf.Controls.Add($btnInMd)
-
-    $y += 34
-    $lblOutPdf = New-Object System.Windows.Forms.Label
-    $lblOutPdf.Text = '出力 PDF (.pdf):'
-    $lblOutPdf.Location = New-Object System.Drawing.Point(12, ($y + 4))
-    $lblOutPdf.Size = New-Object System.Drawing.Size(150, 22)
-    $tabPdf.Controls.Add($lblOutPdf)
-
+    $rowOutPdf = & $newPathRow
+    $lblOutPdf = & $newRowLabel '出力 PDF (.pdf):'
     $txtOutPdf = New-Object System.Windows.Forms.TextBox
-    $txtOutPdf.Location = New-Object System.Drawing.Point(168, $y)
-    $txtOutPdf.Size = New-Object System.Drawing.Size(470, 24)
-    $txtOutPdf.Anchor = 'Top, Left, Right'
     $txtOutPdf.Text = [string]$settings['OutputPdf']
-    $tabPdf.Controls.Add($txtOutPdf)
+    $btnOutPdf = & $newBrowseButton
+    & $placeInRow $rowOutPdf $lblOutPdf $txtOutPdf $btnOutPdf $null
+    $layPdf.Controls.Add($rowOutPdf, 0, 2)
 
-    $btnOutPdf = New-Object System.Windows.Forms.Button
-    $btnOutPdf.Text = '参照...'
-    $btnOutPdf.Location = New-Object System.Drawing.Point(646, ($y - 1))
-    $btnOutPdf.Size = New-Object System.Drawing.Size(85, 26)
-    $btnOutPdf.Anchor = 'Top, Right'
-    $tabPdf.Controls.Add($btnOutPdf)
-
-    $y += 34
-    $lblBrowser = New-Object System.Windows.Forms.Label
-    $lblBrowser.Text = 'Edge / Chrome パス:'
-    $lblBrowser.Location = New-Object System.Drawing.Point(12, ($y + 4))
-    $lblBrowser.Size = New-Object System.Drawing.Size(150, 22)
-    $tabPdf.Controls.Add($lblBrowser)
-
+    $rowBrowser = & $newPathRow
+    $lblBrowser = & $newRowLabel 'Edge / Chrome パス:'
     $txtBrowser = New-Object System.Windows.Forms.TextBox
-    $txtBrowser.Location = New-Object System.Drawing.Point(168, $y)
-    $txtBrowser.Size = New-Object System.Drawing.Size(470, 24)
-    $txtBrowser.Anchor = 'Top, Left, Right'
     $txtBrowser.Text = [string]$settings['BrowserPath']
-    $tabPdf.Controls.Add($txtBrowser)
+    $btnBrowser = & $newBrowseButton
+    & $placeInRow $rowBrowser $lblBrowser $txtBrowser $btnBrowser $null
+    $layPdf.Controls.Add($rowBrowser, 0, 3)
 
-    $btnBrowser = New-Object System.Windows.Forms.Button
-    $btnBrowser.Text = '参照...'
-    $btnBrowser.Location = New-Object System.Drawing.Point(646, ($y - 1))
-    $btnBrowser.Size = New-Object System.Drawing.Size(85, 26)
-    $btnBrowser.Anchor = 'Top, Right'
-    $tabPdf.Controls.Add($btnBrowser)
+    $lblBrowserHint = & $newHintLabel '※ 通常は自動検出された Edge のままで使えます（変更不要）'
+    $layPdf.Controls.Add($lblBrowserHint, 0, 4)
 
-    $y += 34
-    $lblMmdc = New-Object System.Windows.Forms.Label
-    $lblMmdc.Text = 'Mermaid mmdc (任意):'
-    $lblMmdc.Location = New-Object System.Drawing.Point(12, ($y + 4))
-    $lblMmdc.Size = New-Object System.Drawing.Size(150, 22)
-    $tabPdf.Controls.Add($lblMmdc)
-
+    $rowMmdc = & $newPathRow
+    $lblMmdc = & $newRowLabel 'Mermaid 図ツール (任意):'
     $txtMmdc = New-Object System.Windows.Forms.TextBox
-    $txtMmdc.Location = New-Object System.Drawing.Point(168, $y)
-    $txtMmdc.Size = New-Object System.Drawing.Size(470, 24)
-    $txtMmdc.Anchor = 'Top, Left, Right'
     $txtMmdc.Text = [string]$settings['MmdcPath']
-    $tabPdf.Controls.Add($txtMmdc)
+    $btnMmdc = & $newBrowseButton
+    $btnMmdcHelp = New-Object System.Windows.Forms.Button
+    $btnMmdcHelp.Text = '?'
+    $btnMmdcHelp.Font = New-Object System.Drawing.Font('Yu Gothic UI', 9, [System.Drawing.FontStyle]::Bold)
+    $btnMmdcHelp.UseVisualStyleBackColor = $true
+    & $placeInRow $rowMmdc $lblMmdc $txtMmdc $btnMmdc $btnMmdcHelp
+    $layPdf.Controls.Add($rowMmdc, 0, 5)
 
-    $btnMmdc = New-Object System.Windows.Forms.Button
-    $btnMmdc.Text = '参照...'
-    $btnMmdc.Location = New-Object System.Drawing.Point(646, ($y - 1))
-    $btnMmdc.Size = New-Object System.Drawing.Size(85, 26)
-    $btnMmdc.Anchor = 'Top, Right'
-    $tabPdf.Controls.Add($btnMmdc)
+    $lblMmdcHint = & $newHintLabel '※ ```mermaid 図を画像化したい場合だけ mmdc.cmd を指定（不要なら空欄で OK）'
+    $layPdf.Controls.Add($lblMmdcHint, 0, 6)
 
     # Options GroupBox
-    $y += 38
     $grpOpt = New-Object System.Windows.Forms.GroupBox
     $grpOpt.Text = '変換・N-up 集約・しおりオプション'
-    $grpOpt.Location = New-Object System.Drawing.Point(12, $y)
-    $grpOpt.Size = New-Object System.Drawing.Size(720, 206)
-    $grpOpt.Anchor = 'Top, Left, Right'
-    $tabPdf.Controls.Add($grpOpt)
+    $grpOpt.Dock = 'Fill'
+    $grpOpt.Margin = New-Object System.Windows.Forms.Padding(3, 4, 3, 4)
+    $layPdf.Controls.Add($grpOpt, 0, 7)
 
     $paperList = @('A0', 'A1', 'A2', 'A3', 'A4', 'A5', 'B4', 'B5', 'Letter', 'Legal')
 
@@ -3368,237 +3447,373 @@ function Show-MdToPdfGui {
     $grpOpt.Controls.Add($chkFolderBm)
 
     # Action buttons row
-    $y += 218
+    $pnlActions = New-Object System.Windows.Forms.FlowLayoutPanel
+    $pnlActions.Dock = 'Fill'
+    $pnlActions.FlowDirection = 'LeftToRight'
+    $pnlActions.WrapContents = $false
+    $pnlActions.Margin = New-Object System.Windows.Forms.Padding(0)
+    $layPdf.Controls.Add($pnlActions, 0, 8)
+
     $btnRunPdf = New-Object System.Windows.Forms.Button
     $btnRunPdf.Text = 'PDF変換を実行'
-    $btnRunPdf.Location = New-Object System.Drawing.Point(12, $y)
     $btnRunPdf.Size = New-Object System.Drawing.Size(160, 34)
+    $btnRunPdf.Margin = New-Object System.Windows.Forms.Padding(3, 4, 8, 4)
     $btnRunPdf.Font = New-Object System.Drawing.Font('Yu Gothic UI', 10, [System.Drawing.FontStyle]::Bold)
-    $tabPdf.Controls.Add($btnRunPdf)
+    $pnlActions.Controls.Add($btnRunPdf)
 
     $btnCancelPdf = New-Object System.Windows.Forms.Button
     $btnCancelPdf.Text = 'キャンセル'
-    $btnCancelPdf.Location = New-Object System.Drawing.Point(184, $y)
     $btnCancelPdf.Size = New-Object System.Drawing.Size(105, 34)
+    $btnCancelPdf.Margin = New-Object System.Windows.Forms.Padding(3, 4, 8, 4)
     $btnCancelPdf.Enabled = $false
-    $tabPdf.Controls.Add($btnCancelPdf)
+    $pnlActions.Controls.Add($btnCancelPdf)
 
     $btnOpenOutDir = New-Object System.Windows.Forms.Button
     $btnOpenOutDir.Text = '出力フォルダを開く'
-    $btnOpenOutDir.Location = New-Object System.Drawing.Point(301, $y)
     $btnOpenOutDir.Size = New-Object System.Drawing.Size(145, 34)
-    $tabPdf.Controls.Add($btnOpenOutDir)
+    $btnOpenOutDir.Margin = New-Object System.Windows.Forms.Padding(3, 4, 8, 4)
+    $pnlActions.Controls.Add($btnOpenOutDir)
 
     # Log box
-    $y += 44
     $txtLog = New-Object System.Windows.Forms.TextBox
-    $txtLog.Location = New-Object System.Drawing.Point(12, $y)
-    $txtLog.Size = New-Object System.Drawing.Size(720, 168)
-    $txtLog.Anchor = 'Top, Bottom, Left, Right'
+    $txtLog.Dock = 'Fill'
+    $txtLog.Margin = New-Object System.Windows.Forms.Padding(3, 4, 3, 3)
     $txtLog.Multiline = $true
     $txtLog.ScrollBars = 'Vertical'
     $txtLog.ReadOnly = $true
     $txtLog.Font = New-Object System.Drawing.Font('Consolas', 9)
-    $tabPdf.Controls.Add($txtLog)
+    $layPdf.Controls.Add($txtLog, 0, 9)
 
     # --------------------------------------------------------------------------
     # Tab 2: Image Folder -> Markdown (generate_image_markdown)
     # --------------------------------------------------------------------------
     $tabImg = New-Object System.Windows.Forms.TabPage
     $tabImg.Text = '画像フォルダ → Markdown 生成'
-    $tabImg.Padding = New-Object System.Windows.Forms.Padding(10)
+    $tabImg.Size = New-Object System.Drawing.Size(810, 680)
+    $tabImg.UseVisualStyleBackColor = $true
     $tabs.TabPages.Add($tabImg)
 
-    $iy = 16
-    $lblImgDir = New-Object System.Windows.Forms.Label
-    $lblImgDir.Text = '入力画像フォルダ:'
-    $lblImgDir.Location = New-Object System.Drawing.Point(12, ($iy + 4))
-    $lblImgDir.Size = New-Object System.Drawing.Size(150, 22)
-    $tabImg.Controls.Add($lblImgDir)
+    $layImg = & $newRootLayout 7
+    & $addRowStyle $layImg 'Absolute' 54   # 0 guide
+    & $addRowStyle $layImg 'Absolute' 34   # 1 image dir
+    & $addRowStyle $layImg 'Absolute' 34   # 2 output md
+    & $addRowStyle $layImg 'Absolute' 24   # 3 note
+    & $addRowStyle $layImg 'Absolute' 30   # 4 checkbox
+    & $addRowStyle $layImg 'Absolute' 44   # 5 buttons
+    & $addRowStyle $layImg 'Percent' 100   # 6 preview
+    $tabImg.Controls.Add($layImg)
 
+    $pnlGuideImg = & $newGuidePanel '選択したフォルダ内の画像（サブフォルダ含む）をフォルダ見出し付きの Markdown にまとめます。
+そのままタブ 1 へ送ってしおり付き PDF にできます。'
+    $layImg.Controls.Add($pnlGuideImg, 0, 0)
+
+    $rowImgDir = & $newPathRow
+    $lblImgDir = & $newRowLabel '入力画像フォルダ:'
     $txtImgDir = New-Object System.Windows.Forms.TextBox
-    $txtImgDir.Location = New-Object System.Drawing.Point(168, $iy)
-    $txtImgDir.Size = New-Object System.Drawing.Size(470, 24)
-    $txtImgDir.Anchor = 'Top, Left, Right'
     $txtImgDir.AllowDrop = $true
     $txtImgDir.Text = [string]$settings['ImageInputDir']
-    $tabImg.Controls.Add($txtImgDir)
+    $btnImgDir = & $newBrowseButton
+    & $placeInRow $rowImgDir $lblImgDir $txtImgDir $btnImgDir $null
+    $layImg.Controls.Add($rowImgDir, 0, 1)
 
-    $btnImgDir = New-Object System.Windows.Forms.Button
-    $btnImgDir.Text = '参照...'
-    $btnImgDir.Location = New-Object System.Drawing.Point(646, ($iy - 1))
-    $btnImgDir.Size = New-Object System.Drawing.Size(85, 26)
-    $btnImgDir.Anchor = 'Top, Right'
-    $tabImg.Controls.Add($btnImgDir)
-
-    $iy += 36
-    $lblImgMd = New-Object System.Windows.Forms.Label
-    $lblImgMd.Text = '出力 Markdown (.md):'
-    $lblImgMd.Location = New-Object System.Drawing.Point(12, ($iy + 4))
-    $lblImgMd.Size = New-Object System.Drawing.Size(150, 22)
-    $tabImg.Controls.Add($lblImgMd)
-
+    $rowImgMd = & $newPathRow
+    $lblImgMd = & $newRowLabel '出力 Markdown (.md):'
     $txtImgMd = New-Object System.Windows.Forms.TextBox
-    $txtImgMd.Location = New-Object System.Drawing.Point(168, $iy)
-    $txtImgMd.Size = New-Object System.Drawing.Size(470, 24)
-    $txtImgMd.Anchor = 'Top, Left, Right'
     $txtImgMd.Text = [string]$settings['ImageOutputMd']
-    $tabImg.Controls.Add($txtImgMd)
+    $btnImgMd = & $newBrowseButton
+    & $placeInRow $rowImgMd $lblImgMd $txtImgMd $btnImgMd $null
+    $layImg.Controls.Add($rowImgMd, 0, 2)
 
-    $btnImgMd = New-Object System.Windows.Forms.Button
-    $btnImgMd.Text = '参照...'
-    $btnImgMd.Location = New-Object System.Drawing.Point(646, ($iy - 1))
-    $btnImgMd.Size = New-Object System.Drawing.Size(85, 26)
-    $btnImgMd.Anchor = 'Top, Right'
-    $tabImg.Controls.Add($btnImgMd)
+    $lblImgNote = & $newHintLabel '対象拡張子: .png, .jpg, .jpeg, .gif, .webp, .bmp, .tif, .tiff, .svg（サブフォルダごとに # 見出しで自動分類）'
+    $lblImgNote.Margin = New-Object System.Windows.Forms.Padding(8, 0, 3, 0)
+    $layImg.Controls.Add($lblImgNote, 0, 3)
 
-    $iy += 34
-    $lblImgNote = New-Object System.Windows.Forms.Label
-    $lblImgNote.Text = '対象拡張子: .png, .jpg, .jpeg, .gif, .webp, .bmp, .tif, .tiff, .svg（サブフォルダごとに # 見出しで自動分類）'
-    $lblImgNote.Location = New-Object System.Drawing.Point(16, $iy)
-    $lblImgNote.Size = New-Object System.Drawing.Size(700, 22)
-    $lblImgNote.ForeColor = [System.Drawing.Color]::DimGray
-    $tabImg.Controls.Add($lblImgNote)
-
-    $iy += 30
     $chkAutoPdf = New-Object System.Windows.Forms.CheckBox
     $chkAutoPdf.Text = '生成後そのまま PDF 変換も実行する'
-    $chkAutoPdf.Location = New-Object System.Drawing.Point(16, $iy)
-    $chkAutoPdf.Size = New-Object System.Drawing.Size(300, 24)
+    $chkAutoPdf.Dock = 'Fill'
+    $chkAutoPdf.Margin = New-Object System.Windows.Forms.Padding(8, 2, 3, 2)
     $chkAutoPdf.Checked = [bool]$settings['AutoPdfAfterImg']
-    $tabImg.Controls.Add($chkAutoPdf)
+    $layImg.Controls.Add($chkAutoPdf, 0, 4)
 
-    $iy += 36
+    $pnlImgActions = New-Object System.Windows.Forms.FlowLayoutPanel
+    $pnlImgActions.Dock = 'Fill'
+    $pnlImgActions.FlowDirection = 'LeftToRight'
+    $pnlImgActions.WrapContents = $false
+    $pnlImgActions.Margin = New-Object System.Windows.Forms.Padding(0)
+    $layImg.Controls.Add($pnlImgActions, 0, 5)
+
     $btnGenMdOnly = New-Object System.Windows.Forms.Button
     $btnGenMdOnly.Text = 'Markdown を生成'
-    $btnGenMdOnly.Location = New-Object System.Drawing.Point(12, $iy)
     $btnGenMdOnly.Size = New-Object System.Drawing.Size(165, 34)
+    $btnGenMdOnly.Margin = New-Object System.Windows.Forms.Padding(3, 4, 10, 4)
     $btnGenMdOnly.Font = New-Object System.Drawing.Font('Yu Gothic UI', 9.5, [System.Drawing.FontStyle]::Bold)
-    $tabImg.Controls.Add($btnGenMdOnly)
+    $pnlImgActions.Controls.Add($btnGenMdOnly)
 
     $btnGenAndSend = New-Object System.Windows.Forms.Button
     $btnGenAndSend.Text = 'Markdown を生成して PDF 変換タブへ送る'
-    $btnGenAndSend.Location = New-Object System.Drawing.Point(190, $iy)
     $btnGenAndSend.Size = New-Object System.Drawing.Size(290, 34)
-    $tabImg.Controls.Add($btnGenAndSend)
+    $btnGenAndSend.Margin = New-Object System.Windows.Forms.Padding(3, 4, 8, 4)
+    $pnlImgActions.Controls.Add($btnGenAndSend)
 
-    $iy += 46
     $txtImgPreview = New-Object System.Windows.Forms.TextBox
-    $txtImgPreview.Location = New-Object System.Drawing.Point(12, $iy)
-    $txtImgPreview.Size = New-Object System.Drawing.Size(720, 360)
-    $txtImgPreview.Anchor = 'Top, Bottom, Left, Right'
+    $txtImgPreview.Dock = 'Fill'
+    $txtImgPreview.Margin = New-Object System.Windows.Forms.Padding(3, 4, 3, 3)
     $txtImgPreview.Multiline = $true
     $txtImgPreview.ScrollBars = 'Both'
     $txtImgPreview.ReadOnly = $true
     $txtImgPreview.Font = New-Object System.Drawing.Font('Consolas', 9)
-    $tabImg.Controls.Add($txtImgPreview)
+    $layImg.Controls.Add($txtImgPreview, 0, 6)
 
     # --------------------------------------------------------------------------
     # Tab 3: Merge Multiple Markdown Files (Folder Hierarchy Bookmarks)
     # --------------------------------------------------------------------------
     $tabMerge = New-Object System.Windows.Forms.TabPage
     $tabMerge.Text = '複数MD結合（フォルダ階層しおり）'
-    $tabMerge.Padding = New-Object System.Windows.Forms.Padding(10)
+    $tabMerge.Size = New-Object System.Drawing.Size(810, 680)
+    $tabMerge.UseVisualStyleBackColor = $true
     $tabs.TabPages.Add($tabMerge)
 
-    $my = 16
-    $lblMergeDir = New-Object System.Windows.Forms.Label
-    $lblMergeDir.Text = '入力 MD フォルダ:'
-    $lblMergeDir.Location = New-Object System.Drawing.Point(12, ($my + 4))
-    $lblMergeDir.Size = New-Object System.Drawing.Size(150, 22)
-    $tabMerge.Controls.Add($lblMergeDir)
+    $layMerge = & $newRootLayout 8
+    & $addRowStyle $layMerge 'Absolute' 54   # 0 guide
+    & $addRowStyle $layMerge 'Absolute' 34   # 1 input dir
+    & $addRowStyle $layMerge 'Absolute' 34   # 2 output md
+    & $addRowStyle $layMerge 'Absolute' 24   # 3 note
+    & $addRowStyle $layMerge 'Absolute' 30   # 4 checkboxes
+    & $addRowStyle $layMerge 'Absolute' 30   # 5 auto pdf
+    & $addRowStyle $layMerge 'Absolute' 44   # 6 buttons
+    & $addRowStyle $layMerge 'Percent' 100   # 7 preview
+    $tabMerge.Controls.Add($layMerge)
 
+    $pnlGuideMerge = & $newGuidePanel '選択したフォルダ配下の複数 .md を結合します。ファイル名（サブフォルダは \ 区切り）を大見出しにし、
+PDF 化時にフォルダ構成そのままの多階層しおりを作ります。'
+    $layMerge.Controls.Add($pnlGuideMerge, 0, 0)
+
+    $rowMergeDir = & $newPathRow
+    $lblMergeDir = & $newRowLabel '入力フォルダ（複数MD）:'
     $txtMergeDir = New-Object System.Windows.Forms.TextBox
-    $txtMergeDir.Location = New-Object System.Drawing.Point(168, $my)
-    $txtMergeDir.Size = New-Object System.Drawing.Size(470, 24)
-    $txtMergeDir.Anchor = 'Top, Left, Right'
     $txtMergeDir.AllowDrop = $true
     $txtMergeDir.Text = [string]$settings['MergeInputDir']
-    $tabMerge.Controls.Add($txtMergeDir)
+    $btnMergeDir = & $newBrowseButton
+    & $placeInRow $rowMergeDir $lblMergeDir $txtMergeDir $btnMergeDir $null
+    $layMerge.Controls.Add($rowMergeDir, 0, 1)
 
-    $btnMergeDir = New-Object System.Windows.Forms.Button
-    $btnMergeDir.Text = '参照...'
-    $btnMergeDir.Location = New-Object System.Drawing.Point(646, ($my - 1))
-    $btnMergeDir.Size = New-Object System.Drawing.Size(85, 26)
-    $btnMergeDir.Anchor = 'Top, Right'
-    $tabMerge.Controls.Add($btnMergeDir)
-
-    $my += 36
-    $lblMergeOutMd = New-Object System.Windows.Forms.Label
-    $lblMergeOutMd.Text = '出力結合 Markdown (.md):'
-    $lblMergeOutMd.Location = New-Object System.Drawing.Point(12, ($my + 4))
-    $lblMergeOutMd.Size = New-Object System.Drawing.Size(154, 22)
-    $tabMerge.Controls.Add($lblMergeOutMd)
-
+    $rowMergeOut = & $newPathRow
+    $lblMergeOutMd = & $newRowLabel '結合後 Markdown (.md):'
     $txtMergeOutMd = New-Object System.Windows.Forms.TextBox
-    $txtMergeOutMd.Location = New-Object System.Drawing.Point(168, $my)
-    $txtMergeOutMd.Size = New-Object System.Drawing.Size(470, 24)
-    $txtMergeOutMd.Anchor = 'Top, Left, Right'
     $txtMergeOutMd.Text = [string]$settings['MergeOutputMd']
-    $tabMerge.Controls.Add($txtMergeOutMd)
+    $btnMergeOutMd = & $newBrowseButton
+    & $placeInRow $rowMergeOut $lblMergeOutMd $txtMergeOutMd $btnMergeOutMd $null
+    $layMerge.Controls.Add($rowMergeOut, 0, 2)
 
-    $btnMergeOutMd = New-Object System.Windows.Forms.Button
-    $btnMergeOutMd.Text = '参照...'
-    $btnMergeOutMd.Location = New-Object System.Drawing.Point(646, ($my - 1))
-    $btnMergeOutMd.Size = New-Object System.Drawing.Size(85, 26)
-    $btnMergeOutMd.Anchor = 'Top, Right'
-    $tabMerge.Controls.Add($btnMergeOutMd)
+    $lblMergeNote = & $newHintLabel 'フォルダ配下の .md を再帰結合（大見出し: ファイル名 / サブフォルダ配下は サブフォルダ\ファイル名 → しおりにフォルダ階層を維持）'
+    $lblMergeNote.Margin = New-Object System.Windows.Forms.Padding(8, 0, 3, 0)
+    $layMerge.Controls.Add($lblMergeNote, 0, 3)
 
-    $my += 34
-    $lblMergeNote = New-Object System.Windows.Forms.Label
-    $lblMergeNote.Text = 'フォルダ配下の .md を再帰結合（大見出し: ファイル名 / サブフォルダ配下は サブフォルダ\ファイル名 → しおりにフォルダ階層を維持）'
-    $lblMergeNote.Location = New-Object System.Drawing.Point(16, $my)
-    $lblMergeNote.Size = New-Object System.Drawing.Size(715, 22)
-    $lblMergeNote.ForeColor = [System.Drawing.Color]::DimGray
-    $tabMerge.Controls.Add($lblMergeNote)
+    $pnlMergeChk = New-Object System.Windows.Forms.FlowLayoutPanel
+    $pnlMergeChk.Dock = 'Fill'
+    $pnlMergeChk.FlowDirection = 'LeftToRight'
+    $pnlMergeChk.WrapContents = $false
+    $pnlMergeChk.Margin = New-Object System.Windows.Forms.Padding(0)
+    $layMerge.Controls.Add($pnlMergeChk, 0, 4)
 
-    $my += 28
     $chkMergeShift = New-Object System.Windows.Forms.CheckBox
     $chkMergeShift.Text = '元ファイル内の見出しを1段下げる（# → ##）'
-    $chkMergeShift.Location = New-Object System.Drawing.Point(16, $my)
-    $chkMergeShift.Size = New-Object System.Drawing.Size(320, 24)
+    $chkMergeShift.AutoSize = $true
+    $chkMergeShift.Margin = New-Object System.Windows.Forms.Padding(8, 4, 24, 2)
     $chkMergeShift.Checked = [bool]$settings['MergeShiftHeadings']
-    $tabMerge.Controls.Add($chkMergeShift)
+    $pnlMergeChk.Controls.Add($chkMergeShift)
 
     $chkMergeRebase = New-Object System.Windows.Forms.CheckBox
     $chkMergeRebase.Text = '相対画像パスを結合先基準に自動補正'
-    $chkMergeRebase.Location = New-Object System.Drawing.Point(350, $my)
-    $chkMergeRebase.Size = New-Object System.Drawing.Size(320, 24)
+    $chkMergeRebase.AutoSize = $true
+    $chkMergeRebase.Margin = New-Object System.Windows.Forms.Padding(4, 4, 8, 2)
     $chkMergeRebase.Checked = [bool]$settings['MergeRebaseImages']
-    $tabMerge.Controls.Add($chkMergeRebase)
+    $pnlMergeChk.Controls.Add($chkMergeRebase)
 
-    $my += 28
     $chkMergeAutoPdf = New-Object System.Windows.Forms.CheckBox
     $chkMergeAutoPdf.Text = '結合後そのまま PDF 変換も実行（タブ1の設定を使用）'
-    $chkMergeAutoPdf.Location = New-Object System.Drawing.Point(16, $my)
-    $chkMergeAutoPdf.Size = New-Object System.Drawing.Size(420, 24)
+    $chkMergeAutoPdf.Dock = 'Fill'
+    $chkMergeAutoPdf.Margin = New-Object System.Windows.Forms.Padding(8, 2, 3, 2)
     $chkMergeAutoPdf.Checked = [bool]$settings['AutoPdfAfterMerge']
-    $tabMerge.Controls.Add($chkMergeAutoPdf)
+    $layMerge.Controls.Add($chkMergeAutoPdf, 0, 5)
 
-    $my += 34
+    $pnlMergeActions = New-Object System.Windows.Forms.FlowLayoutPanel
+    $pnlMergeActions.Dock = 'Fill'
+    $pnlMergeActions.FlowDirection = 'LeftToRight'
+    $pnlMergeActions.WrapContents = $false
+    $pnlMergeActions.Margin = New-Object System.Windows.Forms.Padding(0)
+    $layMerge.Controls.Add($pnlMergeActions, 0, 6)
+
     $btnMergeOnly = New-Object System.Windows.Forms.Button
     $btnMergeOnly.Text = '複数MDを結合'
-    $btnMergeOnly.Location = New-Object System.Drawing.Point(12, $my)
     $btnMergeOnly.Size = New-Object System.Drawing.Size(165, 34)
+    $btnMergeOnly.Margin = New-Object System.Windows.Forms.Padding(3, 4, 10, 4)
     $btnMergeOnly.Font = New-Object System.Drawing.Font('Yu Gothic UI', 9.5, [System.Drawing.FontStyle]::Bold)
-    $tabMerge.Controls.Add($btnMergeOnly)
+    $pnlMergeActions.Controls.Add($btnMergeOnly)
 
     $btnMergeAndSend = New-Object System.Windows.Forms.Button
     $btnMergeAndSend.Text = '結合してPDF変換タブへ送る'
-    $btnMergeAndSend.Location = New-Object System.Drawing.Point(190, $my)
     $btnMergeAndSend.Size = New-Object System.Drawing.Size(260, 34)
-    $tabMerge.Controls.Add($btnMergeAndSend)
+    $btnMergeAndSend.Margin = New-Object System.Windows.Forms.Padding(3, 4, 8, 4)
+    $pnlMergeActions.Controls.Add($btnMergeAndSend)
 
-    $my += 44
     $txtMergePreview = New-Object System.Windows.Forms.TextBox
-    $txtMergePreview.Location = New-Object System.Drawing.Point(12, $my)
-    $txtMergePreview.Size = New-Object System.Drawing.Size(720, 336)
-    $txtMergePreview.Anchor = 'Top, Bottom, Left, Right'
+    $txtMergePreview.Dock = 'Fill'
+    $txtMergePreview.Margin = New-Object System.Windows.Forms.Padding(3, 4, 3, 3)
     $txtMergePreview.Multiline = $true
     $txtMergePreview.ScrollBars = 'Both'
     $txtMergePreview.ReadOnly = $true
     $txtMergePreview.Font = New-Object System.Drawing.Font('Consolas', 9)
-    $tabMerge.Controls.Add($txtMergePreview)
+    $layMerge.Controls.Add($txtMergePreview, 0, 7)
+
+    # --------------------------------------------------------------------------
+    # Tab 4: User Guide
+    # --------------------------------------------------------------------------
+    $tabHelp = New-Object System.Windows.Forms.TabPage
+    $tabHelp.Text = '使い方・設定ガイド'
+    $tabHelp.Size = New-Object System.Drawing.Size(810, 680)
+    $tabHelp.UseVisualStyleBackColor = $true
+    $tabHelp.Padding = New-Object System.Windows.Forms.Padding(8)
+    $tabs.TabPages.Add($tabHelp)
+
+    $guideLines = @(
+        '■ 使い方・設定ガイド',
+        '',
+        '● 3つのタブの使い分け',
+        '  ・タブ1「Markdown → しおり付き PDF 変換」',
+        '      Markdown (.md) を PDF にし、見出しから自動でしおり（ブックマーク）を付けます。',
+        '  ・タブ2「画像フォルダ → Markdown 生成」',
+        '      フォルダ内の画像（サブフォルダ含む）を、フォルダごとの見出し付き Markdown にまとめます。',
+        '  ・タブ3「複数MD結合（フォルダ階層しおり）」',
+        '      フォルダ配下の複数の .md を 1 つに結合します。ファイル名（サブフォルダは \ 区切り）が大見出しになり、',
+        '      PDF 化するとフォルダ構成そのままの多階層しおりになります。',
+        '',
+        '● 基本の使い方（3ステップ）',
+        '  1. 使いたいタブを開き、入力欄の右にある「参照...」を押してファイルやフォルダを選びます。',
+        '     （入力欄へファイルやフォルダをドラッグ＆ドロップしても選べます）',
+        '  2. 出力先は自動で入ります。変えたいときだけ「参照...」で指定してください。',
+        '  3. 「PDF変換を実行」「Markdown を生成」「複数MDを結合」などのボタンを押します。',
+        '     タブ2・タブ3の「〜PDF 変換タブへ送る」を押すと、結果をタブ1の入力に入れて移動します。',
+        '',
+        '● 「Edge / Chrome パス」と「Mermaid 図ツール (mmdc)」',
+        '  ・Edge / Chrome パス: PDF 化に使うブラウザです。通常は自動検出された Edge のままで使えます（変更不要）。',
+        '  ・Mermaid 図ツール (mmdc): Markdown 内の ```mermaid で書かれた図を画像に変換するための任意ツール',
+        '      （@mermaid-js/mermaid-cli）のコマンド mmdc.cmd の場所です。',
+        '  ・Mermaid 図を使わない場合は空欄のままで問題なく動作します。',
+        '      未指定でも変換は止まらず、Mermaid のコードがそのまま文字として表示されるだけです。',
+        '  ・図を画像にしたい場合の入れ方:',
+        '      1) Node.js (https://nodejs.org/) をインストールします。',
+        '      2) コマンドプロンプトで  npm install -g @mermaid-js/mermaid-cli  を実行します。',
+        '      3) %APPDATA%\npm\mmdc.cmd に入り、次回起動時に自動検出されます。',
+        '         自動検出されないときだけ「参照...」で mmdc.cmd を選んでください。',
+        '      右の「?」ボタンでも同じ説明を表示できます。',
+        '',
+        '● よく使うオプション（タブ1）',
+        '  ・N-up 集約ページ数: 2・4・8 などを選ぶと、複数ページを 1 枚に並べてまとめます（1 = そのまま）。',
+        '      「集約出力用紙サイズ」で、まとめた後の用紙を変えられます。',
+        '  ・セクション改ページ: N-up のとき、各大見出し（H1）を出力ページの左上から始めます。',
+        '  ・改ページ見出し / 画像・図の前後で改ページ: どこでページを区切るかを決めます。',
+        '  ・フォルダ階層しおり: 大見出しに含まれる \ 区切りを、フォルダ → サブフォルダ → ファイル の',
+        '      多階層しおりにします（既定でオン。タブ3で結合した Markdown 向け）。',
+        '  ・しおり X座標 (mm): しおりのリンク位置の横座標です。空欄なら既定値を使います。',
+        '',
+        '● よくある質問',
+        '  Q. PDF で画像が表示されません。',
+        '  A. 画像ファイルが Markdown に書かれた場所（相対パス）にあるか確認してください。',
+        '     タブ3では「相対画像パスを結合先基準に自動補正」をオンにしておくとずれにくくなります。',
+        '  Q. 変換でエラーになります / PDF が更新されません。',
+        '  A. 出力先の PDF を Adobe Acrobat や Edge などで開いたままにしていないか確認し、',
+        '     閉じてからもう一度実行してください。',
+        '  Q. ドラッグ＆ドロップは使えますか？',
+        '  A. はい。タブ1の「入力 Markdown」、タブ2の「入力画像フォルダ」、タブ3の「入力フォルダ（複数MD）」に',
+        '     ファイルやフォルダをドロップできます。',
+        '  Q. Mermaid 図が文字のまま表示されます。',
+        '  A. mmdc が指定されていないか見つからない状態です。上の「入れ方」を参考に mmdc.cmd を指定してください。',
+        '  Q. 設定は保存されますか？',
+        '  A. 画面を閉じると、入力欄やオプションの状態がスクリプトと同じフォルダの設定ファイルに保存され、',
+        '     次回起動時に復元されます。'
+    )
+    $txtHelp = New-Object System.Windows.Forms.TextBox
+    $txtHelp.Multiline = $true
+    $txtHelp.ReadOnly = $true
+    $txtHelp.ScrollBars = 'Vertical'
+    $txtHelp.Dock = 'Fill'
+    $txtHelp.WordWrap = $true
+    $txtHelp.BackColor = [System.Drawing.Color]::White
+    $txtHelp.Font = New-Object System.Drawing.Font('Yu Gothic UI', 9.5)
+    $txtHelp.Text = ($guideLines -join "`r`n")
+    $txtHelp.TabStop = $false
+    $txtHelp.HideSelection = $true
+    $txtHelp.Select(0, 0)
+    # タブを開いたときに全文が選択状態（青反転）にならないようにする
+    $txtHelp.Add_GotFocus({ $script:txtHelp.SelectionLength = 0 })
+    $tabHelp.Add_Enter({ $script:txtHelp.SelectionLength = 0 })
+    $tabHelp.Controls.Add($txtHelp)
+
+    # --------------------------------------------------------------------------
+    # ToolTips
+    # --------------------------------------------------------------------------
+    $toolTip.SetToolTip($txtInMd, 'PDF にしたい Markdown (.md) のパスです。「参照...」で選ぶか、ファイルをここへドラッグ＆ドロップしてください。')
+    $toolTip.SetToolTip($btnInMd, 'ファイル選択ダイアログを開いて、入力 Markdown (.md) を選びます。')
+    $toolTip.SetToolTip($txtOutPdf, '出力する PDF の保存先です。空欄なら入力 Markdown と同じ場所・同じ名前の .pdf になります。')
+    $toolTip.SetToolTip($btnOutPdf, '保存ダイアログを開いて、出力 PDF の保存先を選びます。')
+    $toolTip.SetToolTip($txtBrowser, 'PDF 化に使う Edge / Chrome の実行ファイル (msedge.exe など) です。通常は自動検出されたままで変更不要です。')
+    $toolTip.SetToolTip($btnBrowser, 'Edge / Chrome の実行ファイルを選びます（通常は変更不要）。')
+    $toolTip.SetToolTip($txtMmdc, '任意: Mermaid 図を画像に変換する mmdc.cmd のパスです。Mermaid 図を使わない場合は空欄で OK です。')
+    $toolTip.SetToolTip($btnMmdc, 'mmdc.cmd（@mermaid-js/mermaid-cli）を選びます。不要なら空欄のままで構いません。')
+    $toolTip.SetToolTip($btnMmdcHelp, 'Mermaid 図ツール (mmdc) とは何か、空欄でよい理由、入れ方を表示します。')
+    $toolTip.SetToolTip($cmbPaper, 'PDF の用紙サイズを選びます（既定 A4）。')
+    $toolTip.SetToolTip($cmbBreak, 'どの見出しでページを区切るかを選びます。')
+    $toolTip.SetToolTip($chkImgBefore, 'オンにすると、画像・図の直前で改ページします。')
+    $toolTip.SetToolTip($chkImgAfter, 'オンにすると、画像・図の直後で改ページします。')
+    $toolTip.SetToolTip($cmbCols, '1 枚にまとめるページ数です。1 はそのまま、2・4・8 などで N-up 集約します。')
+    $toolTip.SetToolTip($cmbTilePaper, 'N-up 集約した後の用紙サイズです。「入力用紙と同じ」なら変えません。')
+    $toolTip.SetToolTip($chkSecBreak, 'N-up 集約のとき、各大見出し（H1）を出力ページの左上から始めます。')
+    $toolTip.SetToolTip($txtBmX, 'しおりリンク位置の横座標 (mm) です。空欄なら既定値を使います。')
+    $toolTip.SetToolTip($chkFolderBm, '大見出しの \ 区切りを、フォルダ → サブフォルダ → ファイル の多階層しおりにします。')
+    $toolTip.SetToolTip($btnRunPdf, '入力 Markdown をしおり付き PDF に変換します。')
+    $toolTip.SetToolTip($btnCancelPdf, '実行中の PDF 変換を中止します。')
+    $toolTip.SetToolTip($btnOpenOutDir, '出力 PDF のあるフォルダをエクスプローラーで開きます。')
+    $toolTip.SetToolTip($txtLog, '変換の進み具合やエラーを表示します。')
+
+    $toolTip.SetToolTip($txtImgDir, '画像が入っているフォルダです。「参照...」で選ぶか、フォルダをここへドラッグ＆ドロップしてください。')
+    $toolTip.SetToolTip($btnImgDir, 'フォルダ選択ダイアログを開いて、画像フォルダを選びます。')
+    $toolTip.SetToolTip($txtImgMd, '生成する Markdown の保存先です。空欄なら画像フォルダ内の images.md になります。')
+    $toolTip.SetToolTip($btnImgMd, '保存ダイアログを開いて、出力 Markdown の保存先を選びます。')
+    $toolTip.SetToolTip($chkAutoPdf, 'オンにすると、Markdown 生成のあと続けてタブ1の設定で PDF 変換します。')
+    $toolTip.SetToolTip($btnGenMdOnly, '画像フォルダから Markdown を生成します。')
+    $toolTip.SetToolTip($btnGenAndSend, 'Markdown を生成し、タブ1の入力に入れて PDF 変換タブへ移動します。')
+    $toolTip.SetToolTip($txtImgPreview, '生成した Markdown の内容を表示します。')
+
+    $toolTip.SetToolTip($txtMergeDir, '結合したい .md が入っているフォルダです（サブフォルダ含む）。「参照...」かドラッグ＆ドロップで選べます。')
+    $toolTip.SetToolTip($btnMergeDir, 'フォルダ選択ダイアログを開いて、結合する Markdown フォルダを選びます。')
+    $toolTip.SetToolTip($txtMergeOutMd, '結合した Markdown の保存先です。空欄なら入力フォルダの隣に「フォルダ名_merged.md」を作ります。')
+    $toolTip.SetToolTip($btnMergeOutMd, '保存ダイアログを開いて、結合後 Markdown の保存先を選びます。')
+    $toolTip.SetToolTip($chkMergeShift, '各ファイル内の見出しを1段下げて、ファイル名の大見出しの下にぶら下げます。')
+    $toolTip.SetToolTip($chkMergeRebase, '各ファイル内の相対画像パスを、結合後 Markdown の場所から見たパスに直します。')
+    $toolTip.SetToolTip($chkMergeAutoPdf, 'オンにすると、結合のあと続けてタブ1の設定で PDF 変換します。')
+    $toolTip.SetToolTip($btnMergeOnly, 'フォルダ配下の複数 .md を 1 つに結合します。')
+    $toolTip.SetToolTip($btnMergeAndSend, '結合した Markdown をタブ1の入力に入れて PDF 変換タブへ移動します。')
+    $toolTip.SetToolTip($txtMergePreview, '結合した Markdown の内容と結合順を表示します。')
+    $toolTip.SetToolTip($txtHelp, 'このツールの使い方と設定の説明です。')
+
+    $mmdcHelpText = @(
+        'Mermaid 図ツール (mmdc) とは',
+        '',
+        'mmdc は、Markdown の中に ```mermaid で書かれた図を画像に変換するための任意ツールです。',
+        '正式な名前は @mermaid-js/mermaid-cli で、インストールすると mmdc.cmd というコマンドが入ります。',
+        '',
+        '● Mermaid 図を使わない場合',
+        '  この欄は空欄のままで問題なく動作します。',
+        '  未指定でも変換は止まらず、Mermaid のコードがそのまま文字として表示されるだけです。',
+        '',
+        '● 図を画像にしたい場合の入れ方',
+        '  1. Node.js (https://nodejs.org/) をインストールします。',
+        '  2. コマンドプロンプトで次を実行します。',
+        '       npm install -g @mermaid-js/mermaid-cli',
+        '  3. %APPDATA%\npm\mmdc.cmd に入り、次回起動時に自動検出されます。',
+        '     自動検出されないときだけ、「参照...」で mmdc.cmd を選んでください。'
+    ) -join "`r`n"
 
     # --------------------------------------------------------------------------
     # Event Handlers
@@ -3713,6 +3928,12 @@ function Show-MdToPdfGui {
         }
     })
 
+    $btnMmdcHelp.Add_Click({
+        if (-not $SuppressDialogs) {
+            [System.Windows.Forms.MessageBox]::Show($mmdcHelpText, 'Mermaid 図ツール (mmdc) について', 'OK', 'Information') | Out-Null
+        }
+    })
+
     $btnOpenOutDir.Add_Click({
         $outPath = $txtOutPdf.Text.Trim()
         if (-not [string]::IsNullOrWhiteSpace($outPath)) {
@@ -3792,15 +4013,23 @@ function Show-MdToPdfGui {
 
     # Tab 2 handlers
     $btnImgDir.Add_Click({
-        $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-        $dlg.Description = '画像ファイルを検索するフォルダを選択してください'
-        if (-not [string]::IsNullOrWhiteSpace($txtImgDir.Text) -and (Test-Path -LiteralPath $txtImgDir.Text)) {
-            $dlg.SelectedPath = $txtImgDir.Text
+        $selected = $null
+        try {
+            $selected = [MdToPdfTool.ModernFolderPicker]::ShowDialog('画像ファイルを検索するフォルダを選択してください', $txtImgDir.Text.Trim())
+        } catch {
+            $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+            $dlg.Description = '画像ファイルを検索するフォルダを選択してください'
+            if (-not [string]::IsNullOrWhiteSpace($txtImgDir.Text) -and (Test-Path -LiteralPath $txtImgDir.Text)) {
+                $dlg.SelectedPath = $txtImgDir.Text
+            }
+            if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+                $selected = $dlg.SelectedPath
+            }
         }
-        if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-            $txtImgDir.Text = $dlg.SelectedPath
+        if (-not [string]::IsNullOrWhiteSpace($selected)) {
+            $txtImgDir.Text = $selected
             if ([string]::IsNullOrWhiteSpace($txtImgMd.Text)) {
-                $txtImgMd.Text = Join-Path $dlg.SelectedPath 'images.md'
+                $txtImgMd.Text = Join-Path $selected 'images.md'
             }
         }
     })
@@ -3973,7 +4202,40 @@ function Show-MdToPdfGui {
         Save-GuiSettings -Settings (& $collectSettings)
     })
 
+    # WinForms のイベントハンドラーは関数のローカルスコープ外で実行されるため、
+    # StrictMode でも参照できるよう UI の変数・ヘルパーをスクリプトスコープへ公開する。
+    foreach ($uiName in @(
+        'cancelState', 'isBusy', 'form', 'toolTip', 'tabs', 'tabPdf',
+        'txtInMd', 'btnInMd', 'txtOutPdf', 'btnOutPdf', 'txtBrowser', 'btnBrowser',
+        'txtMmdc', 'btnMmdc', 'btnMmdcHelp', 'cmbPaper', 'cmbBreak', 'chkImgBefore',
+        'chkImgAfter', 'cmbCols', 'cmbTilePaper', 'chkSecBreak', 'txtBmX', 'chkFolderBm',
+        'btnRunPdf', 'btnCancelPdf', 'btnOpenOutDir', 'txtLog', 'tabImg', 'txtImgDir',
+        'btnImgDir', 'txtImgMd', 'btnImgMd', 'chkAutoPdf', 'btnGenMdOnly', 'btnGenAndSend',
+        'txtImgPreview', 'tabMerge', 'txtMergeDir', 'btnMergeDir', 'txtMergeOutMd', 'btnMergeOutMd',
+        'chkMergeShift', 'chkMergeRebase', 'chkMergeAutoPdf', 'btnMergeOnly', 'btnMergeAndSend', 'txtMergePreview',
+        'tabHelp', 'txtHelp', 'mmdcHelpText', 'appendLog', 'collectSettings', 'autoFillPdfPath',
+        'executePdfConvert', 'runImageMdGen', 'getDefaultMergeOutPath', 'runMergeMd'
+    )) {
+        Set-Variable -Scope Script -Name ('MdGuiUi_' + $uiName) -Value (Get-Variable -Name $uiName -ValueOnly)
+        Set-Variable -Scope Script -Name $uiName -Value (Get-Variable -Name $uiName -ValueOnly)
+    }
+
+    if ($ReturnFormOnly) {
+        $form.Tag = @{
+            Tabs = $tabs; TabPdf = $tabPdf; TabImg = $tabImg; TabMerge = $tabMerge; TabHelp = $tabHelp
+            ToolTip = $toolTip; BtnMmdcHelp = $btnMmdcHelp; HelpTextBox = $txtHelp
+        }
+        return $form
+    }
+
     [void]$form.ShowDialog()
+}
+
+# レイアウト検証用: 画面を表示せずに Form を組み立てて返す
+function New-MdToPdfGuiForm {
+    [CmdletBinding()]
+    param()
+    return (Show-MdToPdfGui -ReturnFormOnly)
 }
 
 # ==============================================================================
