@@ -7,11 +7,13 @@ Windows 標準の PowerShell 5.1 と C# 5.0（.NET Framework）で動作する G
 - `excel_to_md.ps1`: Excel を Markdown 化（同上）
 - `docx_to_md.ps1`: Word (`.docx`) を Markdown 化（図形・グラフ・コメント・`IMG-XXXX` 画像 PDF 出力対応）
 - `pptx_to_md.ps1`: PowerPoint (`.pptx`) を Markdown 化（スライド・ノート・SmartArt・図形・グラフ・`IMG-XXXX` 画像 PDF 出力対応）
-- `mp4_frame_extractor.ps1`: MP4 フレーム抽出・類似度重複除外・しおり付きマルチアップ PDF・オフライン音声抽出＋ローカル `whisper.cpp` 文字起こし
+- `mp4_frame_extractor.ps1`: MP4 フレーム抽出・類似度重複除外・しおり付きマルチアップ PDF
+- `mp4_transcriber.ps1`: 動画・音声ファイルのオフライン文字起こし（`whisper.cpp`）と音声抽出
 - `md_to_pdf_gui.ps1`: Markdown → しおり付き PDF（Edge 印刷＋純 C# N-up／多階層フォルダしおり）・画像フォルダ → Markdown・複数 Markdown フォルダ結合（アプリ内に「使い方・設定ガイド」タブあり）
+- `xls_to_xlsx.ps1`: `.xls` を `.xlsx` に変換し、元のフォルダ構成を保ったまま別フォルダへ保存（GUI／コマンドライン）
 
 ## 配布 ZIP
-- `../doc_tools_utf8.zip`: 上記 6 本を UTF-8（BOM 付き）`.ps1.txt` としてまとめたアーカイブです。
+- `../doc_tools_utf8.zip`: 上記 8 本を UTF-8（BOM 付き）`.ps1.txt` としてまとめたアーカイブです。
 
 ## 外部ツールの入手先（whisper.cpp / ffmpeg / mermaid-cli）
 
@@ -58,3 +60,20 @@ GUI の各「?」ボタンからも、以下の公式リンクをそのままブ
 - **巨大シートの自動分割印刷**：横幅が大きいシートは文字が潰れない倍率を保つよう自動で複数ページへ分割印刷
 - **画質維持＆容量最適化**：文字・罫線・図形はベクターのまま維持し、大きな埋め込み画像のみ JPEG 最適化＋重複ストリーム排除で軽量化
 - **階層しおり＆自動分割**：`ブック名 → シート名` の階層しおりを付与し、最大ページ数・最大サイズ（MB）で `<頭文字>_sheets_all.pdf` / `<頭文字>_sheets_all_part01.pdf` 等へ自動分割（一覧 `<頭文字>_sheets_pdf_index.csv` を出力。頭文字が空のときは `sheets_all.pdf` / `sheets_pdf_index.csv`）
+
+## xls から xlsx への変換（`xls_to_xlsx.ps1`）
+
+`.xls` ファイルを `.xlsx` に変換し、入力フォルダのフォルダ構成をそのまま保って別の出力フォルダへ保存します。デスクトップ版の Excel を使います。
+
+- **GUI**: ダブルクリック、または引数なしで起動すると画面が開きます。入力フォルダを選ぶと、出力フォルダが空のときは `<入力フォルダ>_xlsx` を提案します。
+- **コマンドライン**:
+  - `powershell -ExecutionPolicy Bypass -File .\xls_to_xlsx.ps1 -Headless -InputDir "C:\in" -OutputDir "C:\out"`
+  - `-Overwrite`: 出力先に同名の `.xlsx` がある場合に上書きします（既定はスキップ）。
+  - `-CopyOtherFiles`: `.xls` 以外のファイルも同じフォルダ構成でコピーします（既定はコピーしない）。
+  - `-NoLogCsv`: 変換結果ログ `xls_to_xlsx_log.csv` を出力しません（既定は出力フォルダに保存）。
+- **対象**: 拡張子が `.xls` のファイルだけを変換します（`.xlsx` / `.xlsm` は変換対象にしません）。Excel の一時ファイル `~$...` は無視します。
+- **出力先**: 入力フォルダと同じ出力フォルダは指定できません。出力フォルダが入力フォルダの中にある場合は、その出力フォルダ配下を走査しません。
+- **同名の衝突**: 同じフォルダに `foo.xls` と `foo.xlsx` がある場合、変換結果の `foo.xlsx` を優先し、元の `foo.xlsx` では上書きしません。
+- **マクロとパスワード**: マクロ付き `.xls` はマクロを除いた `.xlsx` として保存します。パスワード付きファイルはスキップしてログに記録します。
+- **ログ**: `xls_to_xlsx_log.csv`（UTF-8 BOM）。列は `相対パス`, `元ファイル`, `出力ファイル`, `種別`, `結果`, `詳細` です。
+- **終了コード**: エラーがなければ `0`、変換またはコピーに失敗した場合や中止した場合は `1` です。
