@@ -3661,6 +3661,2221 @@ public static class ExcelOverlayRenderer {
 
 Add-Type -TypeDefinition $excelImgPdfCs -Language CSharp -ReferencedAssemblies @("System.Drawing", "System.IO.Compression", "System.IO.Compression.FileSystem")
 
+# ===== 有効シート全体 PDF 出力（軽量化＋階層しおり＋自動分割） =====
+$excelSheetPdfCs = @"
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Globalization;
+using System.IO;
+using System.IO.Compression;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+
+public class ExcelSheetPdfOptions
+{
+    public int MaxPages = 100;
+    public double MaxSizeMB = 50.0;
+    public int JpegQuality = 80;
+    public int MaxImageWidthPx = 1600;
+    public bool OptimizeImages = true;
+    public bool FitToOnePageWide = true;
+    public bool IncludeHiddenSheets = false;
+    public bool OnlyVisualSheets = true;
+    public bool DropBlankPages = true;
+
+    public ExcelSheetPdfOptions() { }
+}
+
+public class ExcelSheetPdfInput
+{
+    public string WorkbookName = "";
+    public string SheetName = "";
+    public string TempPdfPath = "";
+    public long RawBytes = 0;
+    public string Status = "OK";
+    public string Note = "";
+}
+
+public class ExcelSheetPdfIndexRow
+{
+    public string PdfFileName = "";
+    public string WorkbookName = "";
+    public string SheetName = "";
+    public int StartPage = 0;
+    public int PageCount = 0;
+    public double RawSizeKB = 0;
+    public string Status = "";
+}
+
+public class ExcelSheetPdfResult
+{
+    public List<string> WrittenPdfPaths = new List<string>();
+    public List<ExcelSheetPdfIndexRow> IndexRows = new List<ExcelSheetPdfIndexRow>();
+    public string IndexCsvPath = "";
+    public int TotalPages = 0;
+    public long TotalRawBytes = 0;
+    public long TotalOutputBytes = 0;
+    public int ExportedSheetCount = 0;
+    public int SkippedSheetCount = 0;
+    public int DroppedBlankPageCount = 0;
+    public int OptimizedImageCount = 0;
+    public int DedupedStreamCount = 0;
+}
+
+internal abstract class SPdfObj
+{
+    public abstract void WriteTo(Stream s);
+}
+
+internal sealed class SPdfNull : SPdfObj
+{
+    public static readonly SPdfNull Instance = new SPdfNull();
+    public override void WriteTo(Stream s)
+    {
+        byte[] b = Encoding.ASCII.GetBytes("null");
+        s.Write(b, 0, b.Length);
+    }
+}
+
+internal sealed class SPdfBool : SPdfObj
+{
+    public bool Value;
+    public SPdfBool(bool v) { Value = v; }
+    public override void WriteTo(Stream s)
+    {
+        byte[] b = Encoding.ASCII.GetBytes(Value ? "true" : "false");
+        s.Write(b, 0, b.Length);
+    }
+}
+
+internal sealed class SPdfInt : SPdfObj
+{
+    public long Value;
+    public SPdfInt(long v) { Value = v; }
+    public override void WriteTo(Stream s)
+    {
+        byte[] b = Encoding.ASCII.GetBytes(Value.ToString(CultureInfo.InvariantCulture));
+        s.Write(b, 0, b.Length);
+    }
+}
+
+internal sealed class SPdfReal : SPdfObj
+{
+    public double Value;
+    public SPdfReal(double v) { Value = v; }
+    public override void WriteTo(Stream s)
+    {
+        byte[] b = Encoding.ASCII.GetBytes(Value.ToString("0.####", CultureInfo.InvariantCulture));
+        s.Write(b, 0, b.Length);
+    }
+}
+
+internal sealed class SPdfName : SPdfObj
+{
+    public string Name;
+    public SPdfName(string n) { Name = n; }
+    public override void WriteTo(Stream s)
+    {
+        s.WriteByte((byte)'/');
+        byte[] utf8 = Encoding.UTF8.GetBytes(Name ?? "");
+        for (int i = 0; i < utf8.Length; i++)
+        {
+            byte c = utf8[i];
+            if (c < 0x21 || c > 0x7E || c == '#' || c == '/' || c == '(' || c == ')' ||
+                c == '<' || c == '>' || c == '[' || c == ']' || c == '{' || c == '}' || c == '%')
+            {
+                byte[] hex = Encoding.ASCII.GetBytes("#" + c.ToString("X2", CultureInfo.InvariantCulture));
+                s.Write(hex, 0, hex.Length);
+            }
+            else
+            {
+                s.WriteByte(c);
+            }
+        }
+    }
+}
+
+internal sealed class SPdfString : SPdfObj
+{
+    public byte[] Bytes;
+    public bool IsHex;
+    public SPdfString(byte[] bytes, bool isHex) { Bytes = bytes ?? new byte[0]; IsHex = isHex; }
+    public static SPdfString FromUtf16Be(string text)
+    {
+        byte[] body = Encoding.BigEndianUnicode.GetBytes(text ?? "");
+        byte[] buf = new byte[body.Length + 2];
+        buf[0] = 0xFE;
+        buf[1] = 0xFF;
+        Buffer.BlockCopy(body, 0, buf, 2, body.Length);
+        return new SPdfString(buf, true);
+    }
+    public override void WriteTo(Stream s)
+    {
+        if (IsHex)
+        {
+            s.WriteByte((byte)'<');
+            char[] hexChars = "0123456789ABCDEF".ToCharArray();
+            byte[] outBuf = new byte[Bytes.Length * 2];
+            for (int i = 0; i < Bytes.Length; i++)
+            {
+                outBuf[i * 2] = (byte)hexChars[(Bytes[i] >> 4) & 0xF];
+                outBuf[i * 2 + 1] = (byte)hexChars[Bytes[i] & 0xF];
+            }
+            s.Write(outBuf, 0, outBuf.Length);
+            s.WriteByte((byte)'>');
+        }
+        else
+        {
+            s.WriteByte((byte)'(');
+            for (int i = 0; i < Bytes.Length; i++)
+            {
+                byte b = Bytes[i];
+                if (b == '(' || b == ')' || b == '\\')
+                {
+                    s.WriteByte((byte)'\\');
+                    s.WriteByte(b);
+                }
+                else if (b == '\r') { s.WriteByte((byte)'\\'); s.WriteByte((byte)'r'); }
+                else if (b == '\n') { s.WriteByte((byte)'\\'); s.WriteByte((byte)'n'); }
+                else { s.WriteByte(b); }
+            }
+            s.WriteByte((byte)')');
+        }
+    }
+}
+
+internal sealed class SPdfRef : SPdfObj
+{
+    public int ObjNum;
+    public int Gen;
+    public SPdfRef(int objNum, int gen) { ObjNum = objNum; Gen = gen; }
+    public override void WriteTo(Stream s)
+    {
+        byte[] b = Encoding.ASCII.GetBytes(ObjNum.ToString(CultureInfo.InvariantCulture) + " " + Gen.ToString(CultureInfo.InvariantCulture) + " R");
+        s.Write(b, 0, b.Length);
+    }
+}
+
+internal sealed class SPdfArray : SPdfObj
+{
+    public List<SPdfObj> Items = new List<SPdfObj>();
+    public override void WriteTo(Stream s)
+    {
+        s.WriteByte((byte)'[');
+        for (int i = 0; i < Items.Count; i++)
+        {
+            if (i > 0) s.WriteByte((byte)' ');
+            Items[i].WriteTo(s);
+        }
+        s.WriteByte((byte)']');
+    }
+}
+
+internal sealed class SPdfDict : SPdfObj
+{
+    public Dictionary<string, SPdfObj> Map = new Dictionary<string, SPdfObj>(StringComparer.Ordinal);
+    public List<string> Keys = new List<string>();
+    public SPdfObj Get(string key)
+    {
+        SPdfObj v;
+        return Map.TryGetValue(key, out v) ? v : null;
+    }
+    public void Set(string key, SPdfObj val)
+    {
+        if (!Map.ContainsKey(key)) Keys.Add(key);
+        Map[key] = val;
+    }
+    public void Remove(string key)
+    {
+        if (Map.Remove(key)) Keys.Remove(key);
+    }
+    public override void WriteTo(Stream s)
+    {
+        byte[] open = Encoding.ASCII.GetBytes("<<");
+        s.Write(open, 0, open.Length);
+        for (int i = 0; i < Keys.Count; i++)
+        {
+            string k = Keys[i];
+            SPdfObj v;
+            if (!Map.TryGetValue(k, out v) || v == null) continue;
+            s.WriteByte((byte)' ');
+            new SPdfName(k).WriteTo(s);
+            s.WriteByte((byte)' ');
+            v.WriteTo(s);
+        }
+        byte[] close = Encoding.ASCII.GetBytes(" >>");
+        s.Write(close, 0, close.Length);
+    }
+}
+
+internal sealed class SPdfStream : SPdfObj
+{
+    public SPdfDict Dict = new SPdfDict();
+    public byte[] Data = new byte[0];
+    public override void WriteTo(Stream s)
+    {
+        Dict.Set("Length", new SPdfInt(Data.Length));
+        Dict.WriteTo(s);
+        byte[] st = Encoding.ASCII.GetBytes("\nstream\n");
+        s.Write(st, 0, st.Length);
+        if (Data.Length > 0) s.Write(Data, 0, Data.Length);
+        byte[] en = Encoding.ASCII.GetBytes("\nendstream");
+        s.Write(en, 0, en.Length);
+    }
+}
+
+internal sealed class SPdfDoc
+{
+    private byte[] _raw;
+    public Dictionary<int, SPdfObj> Objects = new Dictionary<int, SPdfObj>();
+    public SPdfDict Trailer = new SPdfDict();
+    private Dictionary<int, long> _xrefOffsets = new Dictionary<int, long>();
+    private Dictionary<int, int[]> _xrefCompressed = new Dictionary<int, int[]>();
+    private int _nextObjNum = 1;
+
+    public static SPdfDoc Load(byte[] bytes)
+    {
+        SPdfDoc doc = new SPdfDoc();
+        doc._raw = bytes;
+        doc.ParseXRefAndObjects();
+        return doc;
+    }
+
+    public int AllocateObjNum()
+    {
+        while (Objects.ContainsKey(_nextObjNum)) _nextObjNum++;
+        int id = _nextObjNum;
+        _nextObjNum++;
+        return id;
+    }
+
+    public int AddObject(SPdfObj obj)
+    {
+        int id = AllocateObjNum();
+        Objects[id] = obj;
+        return id;
+    }
+
+    public SPdfObj Resolve(SPdfObj obj)
+    {
+        int guard = 0;
+        while (obj is SPdfRef && guard < 16)
+        {
+            SPdfRef r = (SPdfRef)obj;
+            SPdfObj target = GetObject(r.ObjNum);
+            if (target == null) return null;
+            obj = target;
+            guard++;
+        }
+        return obj;
+    }
+
+    public SPdfObj GetObject(int objNum)
+    {
+        SPdfObj existing;
+        if (Objects.TryGetValue(objNum, out existing)) return existing;
+
+        long offset;
+        if (_xrefOffsets.TryGetValue(objNum, out offset))
+        {
+            SPdfObj parsed = ParseIndirectObjectAt((int)offset, objNum);
+            if (parsed != null)
+            {
+                Objects[objNum] = parsed;
+                return parsed;
+            }
+        }
+
+        int[] comp;
+        if (_xrefCompressed.TryGetValue(objNum, out comp))
+        {
+            LoadObjectStream(comp[0]);
+            if (Objects.TryGetValue(objNum, out existing)) return existing;
+        }
+        return null;
+    }
+
+    public void LoadAllObjects()
+    {
+        List<int> allNums = new List<int>(_xrefOffsets.Keys);
+        for (int i = 0; i < allNums.Count; i++) GetObject(allNums[i]);
+        List<int> compNums = new List<int>(_xrefCompressed.Keys);
+        for (int i = 0; i < compNums.Count; i++) GetObject(compNums[i]);
+        foreach (int k in Objects.Keys)
+        {
+            if (k >= _nextObjNum) _nextObjNum = k + 1;
+        }
+    }
+
+    private void ParseXRefAndObjects()
+    {
+        int startXrefPos = FindLastAscii(_raw, "startxref");
+        if (startXrefPos < 0) throw new InvalidDataException("PDF startxref not found.");
+        int pos = startXrefPos + 9;
+        SkipWs(_raw, ref pos);
+        long xrefOffset = ReadIntAt(_raw, ref pos);
+        HashSet<long> visited = new HashSet<long>();
+        ParseXRefAt(xrefOffset, visited, true);
+        LoadAllObjects();
+    }
+
+    private void ParseXRefAt(long offset, HashSet<long> visited, bool isPrimary)
+    {
+        if (offset < 0 || offset >= _raw.Length || visited.Contains(offset)) return;
+        visited.Add(offset);
+        int pos = (int)offset;
+        SkipWs(_raw, ref pos);
+
+        if (MatchAscii(_raw, pos, "xref"))
+        {
+            pos += 4;
+            SkipWs(_raw, ref pos);
+            while (pos < _raw.Length && !MatchAscii(_raw, pos, "trailer"))
+            {
+                int startObj = (int)ReadIntAt(_raw, ref pos);
+                SkipWs(_raw, ref pos);
+                int count = (int)ReadIntAt(_raw, ref pos);
+                SkipWs(_raw, ref pos);
+                for (int i = 0; i < count; i++)
+                {
+                    long objOff = ReadIntAt(_raw, ref pos);
+                    SkipWs(_raw, ref pos);
+                    ReadIntAt(_raw, ref pos); // gen
+                    SkipWs(_raw, ref pos);
+                    char flag = pos < _raw.Length ? (char)_raw[pos++] : 'f';
+                    SkipWs(_raw, ref pos);
+                    int objNum = startObj + i;
+                    if (flag == 'n' && !_xrefOffsets.ContainsKey(objNum) && !_xrefCompressed.ContainsKey(objNum))
+                    {
+                        _xrefOffsets[objNum] = objOff;
+                        if (objNum >= _nextObjNum) _nextObjNum = objNum + 1;
+                    }
+                }
+            }
+            if (MatchAscii(_raw, pos, "trailer"))
+            {
+                pos += 7;
+                SkipWs(_raw, ref pos);
+                SPdfDict tr = ParseObject(_raw, ref pos) as SPdfDict;
+                if (tr != null)
+                {
+                    if (isPrimary) Trailer = tr;
+                    SPdfInt xrefStm = tr.Get("XRefStm") as SPdfInt;
+                    if (xrefStm != null) ParseXRefAt(xrefStm.Value, visited, false);
+                    SPdfInt prev = tr.Get("Prev") as SPdfInt;
+                    if (prev != null) ParseXRefAt(prev.Value, visited, false);
+                }
+            }
+        }
+        else
+        {
+            SPdfStream xstm = ParseIndirectObjectAt(pos, -1) as SPdfStream;
+            if (xstm == null) throw new InvalidDataException("PDF XRef stream parse failed.");
+            if (isPrimary) Trailer = xstm.Dict;
+
+            byte[] decoded = DecodeStream(xstm);
+            SPdfArray wArr = xstm.Dict.Get("W") as SPdfArray;
+            if (wArr == null || wArr.Items.Count < 3) throw new InvalidDataException("Invalid PDF XRef /W.");
+            int w0 = (int)((SPdfInt)wArr.Items[0]).Value;
+            int w1 = (int)((SPdfInt)wArr.Items[1]).Value;
+            int w2 = (int)((SPdfInt)wArr.Items[2]).Value;
+            int rowSize = w0 + w1 + w2;
+
+            List<int> ranges = new List<int>();
+            SPdfArray idxArr = xstm.Dict.Get("Index") as SPdfArray;
+            if (idxArr != null && idxArr.Items.Count >= 2)
+            {
+                for (int i = 0; i < idxArr.Items.Count; i++)
+                    ranges.Add((int)((SPdfInt)idxArr.Items[i]).Value);
+            }
+            else
+            {
+                SPdfInt sizeObj = xstm.Dict.Get("Size") as SPdfInt;
+                ranges.Add(0);
+                ranges.Add(sizeObj != null ? (int)sizeObj.Value : 0);
+            }
+
+            int off = 0;
+            for (int r = 0; r + 1 < ranges.Count; r += 2)
+            {
+                int startNum = ranges[r];
+                int count = ranges[r + 1];
+                for (int i = 0; i < count; i++)
+                {
+                    if (off + rowSize > decoded.Length) break;
+                    long f0 = w0 == 0 ? 1 : ReadBigEndian(decoded, off, w0);
+                    long f1 = ReadBigEndian(decoded, off + w0, w1);
+                    long f2 = ReadBigEndian(decoded, off + w0 + w1, w2);
+                    off += rowSize;
+
+                    int objNum = startNum + i;
+                    if (!_xrefOffsets.ContainsKey(objNum) && !_xrefCompressed.ContainsKey(objNum))
+                    {
+                        if (f0 == 1)
+                        {
+                            _xrefOffsets[objNum] = f1;
+                            if (objNum >= _nextObjNum) _nextObjNum = objNum + 1;
+                        }
+                        else if (f0 == 2)
+                        {
+                            _xrefCompressed[objNum] = new int[] { (int)f1, (int)f2 };
+                            if (objNum >= _nextObjNum) _nextObjNum = objNum + 1;
+                        }
+                    }
+                }
+            }
+            SPdfInt prev = xstm.Dict.Get("Prev") as SPdfInt;
+            if (prev != null) ParseXRefAt(prev.Value, visited, false);
+        }
+    }
+
+    private void LoadObjectStream(int stmObjNum)
+    {
+        SPdfStream stm = GetObject(stmObjNum) as SPdfStream;
+        if (stm == null) return;
+        SPdfInt nObj = stm.Dict.Get("N") as SPdfInt;
+        SPdfInt firstObj = stm.Dict.Get("First") as SPdfInt;
+        if (nObj == null || firstObj == null) return;
+
+        byte[] data = DecodeStream(stm);
+        int n = (int)nObj.Value;
+        int first = (int)firstObj.Value;
+        int pos = 0;
+        int[] nums = new int[n];
+        int[] offs = new int[n];
+        for (int i = 0; i < n; i++)
+        {
+            SkipWs(data, ref pos);
+            nums[i] = (int)ReadIntAt(data, ref pos);
+            SkipWs(data, ref pos);
+            offs[i] = (int)ReadIntAt(data, ref pos);
+        }
+        for (int i = 0; i < n; i++)
+        {
+            if (Objects.ContainsKey(nums[i])) continue;
+            int p = first + offs[i];
+            if (p < 0 || p >= data.Length) continue;
+            SkipWs(data, ref p);
+            SPdfObj obj = ParseObject(data, ref p);
+            if (obj != null) Objects[nums[i]] = obj;
+        }
+    }
+
+    private SPdfObj ParseIndirectObjectAt(int pos, int expectedObjNum)
+    {
+        if (pos < 0 || pos >= _raw.Length) return null;
+        SkipWs(_raw, ref pos);
+        int objNum = (int)ReadIntAt(_raw, ref pos);
+        if (expectedObjNum >= 0 && objNum != expectedObjNum) { /* tolerate */ }
+        SkipWs(_raw, ref pos);
+        ReadIntAt(_raw, ref pos); // gen
+        SkipWs(_raw, ref pos);
+        if (!MatchAscii(_raw, pos, "obj")) return null;
+        pos += 3;
+        SkipWs(_raw, ref pos);
+        SPdfObj val = ParseObject(_raw, ref pos);
+        SkipWs(_raw, ref pos);
+
+        SPdfDict dict = val as SPdfDict;
+        if (dict != null && MatchAscii(_raw, pos, "stream"))
+        {
+            pos += 6;
+            if (pos < _raw.Length && _raw[pos] == '\r') pos++;
+            if (pos < _raw.Length && _raw[pos] == '\n') pos++;
+
+            int len = -1;
+            SPdfObj lenObj = dict.Get("Length");
+            if (lenObj is SPdfInt) len = (int)((SPdfInt)lenObj).Value;
+            else if (lenObj is SPdfRef)
+            {
+                SPdfInt resolved = Resolve(lenObj) as SPdfInt;
+                if (resolved != null) len = (int)resolved.Value;
+            }
+
+            if (len < 0 || pos + len > _raw.Length)
+            {
+                int endStm = FindAsciiFrom(_raw, pos, "endstream");
+                if (endStm < 0) len = Math.Max(0, _raw.Length - pos);
+                else
+                {
+                    len = endStm - pos;
+                    while (len > 0 && (_raw[pos + len - 1] == '\n' || _raw[pos + len - 1] == '\r')) len--;
+                }
+            }
+            byte[] data = new byte[Math.Max(0, len)];
+            if (len > 0) Buffer.BlockCopy(_raw, pos, data, 0, len);
+            SPdfStream stm = new SPdfStream();
+            stm.Dict = dict;
+            stm.Data = data;
+            return stm;
+        }
+        return val;
+    }
+
+    public static byte[] DecodeStream(SPdfStream stm)
+    {
+        SPdfObj filterObj = stm.Dict.Get("Filter");
+        string filterName = null;
+        if (filterObj is SPdfName) filterName = ((SPdfName)filterObj).Name;
+        else if (filterObj is SPdfArray)
+        {
+            SPdfArray arr = (SPdfArray)filterObj;
+            if (arr.Items.Count == 1 && arr.Items[0] is SPdfName)
+                filterName = ((SPdfName)arr.Items[0]).Name;
+        }
+        if (string.IsNullOrEmpty(filterName)) return stm.Data;
+        if (filterName != "FlateDecode") return stm.Data;
+
+        byte[] raw = FlateDecompress(stm.Data);
+
+        SPdfDict dp = stm.Dict.Get("DecodeParms") as SPdfDict;
+        if (dp == null)
+        {
+            SPdfArray dpa = stm.Dict.Get("DecodeParms") as SPdfArray;
+            if (dpa != null && dpa.Items.Count > 0) dp = dpa.Items[0] as SPdfDict;
+        }
+        if (dp != null)
+        {
+            SPdfInt predObj = dp.Get("Predictor") as SPdfInt;
+            int predictor = predObj != null ? (int)predObj.Value : 1;
+            if (predictor >= 10)
+            {
+                SPdfInt colsObj = dp.Get("Columns") as SPdfInt;
+                SPdfInt colorsObj = dp.Get("Colors") as SPdfInt;
+                SPdfInt bpcObj = dp.Get("BitsPerComponent") as SPdfInt;
+                int cols = colsObj != null ? (int)colsObj.Value : 1;
+                int colors = colorsObj != null ? (int)colorsObj.Value : 1;
+                int bpc = bpcObj != null ? (int)bpcObj.Value : 8;
+                int bpp = Math.Max(1, (colors * bpc + 7) / 8);
+                int rowBytes = (cols * colors * bpc + 7) / 8;
+                int stride = rowBytes + 1;
+                int rows = raw.Length / stride;
+                byte[] outBuf = new byte[rows * rowBytes];
+                byte[] prevRow = new byte[rowBytes];
+                for (int r = 0; r < rows; r++)
+                {
+                    int srcOff = r * stride;
+                    int dstOff = r * rowBytes;
+                    byte pType = raw[srcOff];
+                    for (int c = 0; c < rowBytes; c++)
+                    {
+                        byte x = raw[srcOff + 1 + c];
+                        byte a = c >= bpp ? outBuf[dstOff + c - bpp] : (byte)0;
+                        byte b = prevRow[c];
+                        byte cp = c >= bpp ? prevRow[c - bpp] : (byte)0;
+                        byte v = x;
+                        if (pType == 1) v = (byte)((x + a) & 0xFF);
+                        else if (pType == 2) v = (byte)((x + b) & 0xFF);
+                        else if (pType == 3) v = (byte)((x + ((a + b) >> 1)) & 0xFF);
+                        else if (pType == 4)
+                        {
+                            int p = a + b - cp;
+                            int pa = Math.Abs(p - a);
+                            int pb = Math.Abs(p - b);
+                            int pc = Math.Abs(p - cp);
+                            byte pr = (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : cp);
+                            v = (byte)((x + pr) & 0xFF);
+                        }
+                        outBuf[dstOff + c] = v;
+                    }
+                    Buffer.BlockCopy(outBuf, dstOff, prevRow, 0, rowBytes);
+                }
+                return outBuf;
+            }
+        }
+        return raw;
+    }
+
+    public static byte[] FlateDecompress(byte[] data)
+    {
+        if (data == null || data.Length == 0) return new byte[0];
+        int offset = 0;
+        if (data.Length >= 2 && (data[0] & 0x0F) == 8) offset = 2;
+        try
+        {
+            using (MemoryStream src = new MemoryStream(data, offset, data.Length - offset))
+            using (DeflateStream ds = new DeflateStream(src, CompressionMode.Decompress))
+            using (MemoryStream dst = new MemoryStream())
+            {
+                ds.CopyTo(dst);
+                return dst.ToArray();
+            }
+        }
+        catch
+        {
+            if (offset != 0)
+            {
+                using (MemoryStream src = new MemoryStream(data, 0, data.Length))
+                using (DeflateStream ds = new DeflateStream(src, CompressionMode.Decompress))
+                using (MemoryStream dst = new MemoryStream())
+                {
+                    ds.CopyTo(dst);
+                    return dst.ToArray();
+                }
+            }
+            throw;
+        }
+    }
+
+    public static byte[] FlateCompress(byte[] data)
+    {
+        using (MemoryStream ms = new MemoryStream())
+        {
+            ms.WriteByte(0x78);
+            ms.WriteByte(0x9C);
+            using (DeflateStream ds = new DeflateStream(ms, CompressionMode.Compress, true))
+            {
+                if (data.Length > 0) ds.Write(data, 0, data.Length);
+            }
+            uint s1 = 1;
+            uint s2 = 0;
+            for (int i = 0; i < data.Length; i++)
+            {
+                s1 = (s1 + data[i]) % 65521;
+                s2 = (s2 + s1) % 65521;
+            }
+            uint adler = (s2 << 16) | s1;
+            ms.WriteByte((byte)((adler >> 24) & 0xFF));
+            ms.WriteByte((byte)((adler >> 16) & 0xFF));
+            ms.WriteByte((byte)((adler >> 8) & 0xFF));
+            ms.WriteByte((byte)(adler & 0xFF));
+            return ms.ToArray();
+        }
+    }
+
+    public byte[] SaveBytes()
+    {
+        using (MemoryStream ms = new MemoryStream())
+        {
+            byte[] header = new byte[] {
+                (byte)'%', (byte)'P', (byte)'D', (byte)'F', (byte)'-', (byte)'1', (byte)'.', (byte)'5', (byte)'\n',
+                (byte)'%', 0xE2, 0xE3, 0xCF, 0xD3, (byte)'\n'
+            };
+            ms.Write(header, 0, header.Length);
+
+            int maxId = 0;
+            foreach (int k in Objects.Keys) if (k > maxId) maxId = k;
+            long[] offsets = new long[maxId + 1];
+
+            for (int id = 1; id <= maxId; id++)
+            {
+                SPdfObj obj;
+                if (!Objects.TryGetValue(id, out obj) || obj == null) continue;
+                offsets[id] = ms.Position;
+                byte[] open = Encoding.ASCII.GetBytes(id.ToString(CultureInfo.InvariantCulture) + " 0 obj\n");
+                ms.Write(open, 0, open.Length);
+                obj.WriteTo(ms);
+                byte[] close = Encoding.ASCII.GetBytes("\nendobj\n");
+                ms.Write(close, 0, close.Length);
+            }
+
+            long xrefPos = ms.Position;
+            StringBuilder xref = new StringBuilder();
+            xref.Append("xref\n0 ");
+            xref.Append((maxId + 1).ToString(CultureInfo.InvariantCulture));
+            xref.Append("\n0000000000 65535 f \n");
+            for (int id = 1; id <= maxId; id++)
+            {
+                if (offsets[id] > 0)
+                    xref.Append(offsets[id].ToString("D10", CultureInfo.InvariantCulture) + " 00000 n \n");
+                else
+                    xref.Append("0000000000 65535 f \n");
+            }
+            byte[] xb = Encoding.ASCII.GetBytes(xref.ToString());
+            ms.Write(xb, 0, xb.Length);
+
+            Trailer.Set("Size", new SPdfInt(maxId + 1));
+            Trailer.Remove("Prev");
+            Trailer.Remove("XRefStm");
+            Trailer.Remove("W");
+            Trailer.Remove("Index");
+            Trailer.Remove("Filter");
+            Trailer.Remove("DecodeParms");
+            Trailer.Remove("Length");
+            Trailer.Remove("Type");
+
+            byte[] trOpen = Encoding.ASCII.GetBytes("trailer\n");
+            ms.Write(trOpen, 0, trOpen.Length);
+            Trailer.WriteTo(ms);
+            byte[] trEnd = Encoding.ASCII.GetBytes("\nstartxref\n" + xrefPos.ToString(CultureInfo.InvariantCulture) + "\n%%EOF\n");
+            ms.Write(trEnd, 0, trEnd.Length);
+            return ms.ToArray();
+        }
+    }
+
+    private static SPdfObj ParseObject(byte[] data, ref int pos)
+    {
+        SkipWs(data, ref pos);
+        if (pos >= data.Length) return null;
+        byte b = data[pos];
+
+        if (b == '/') return ParseName(data, ref pos);
+        if (b == '(') return ParseLiteralString(data, ref pos);
+        if (b == '<')
+        {
+            if (pos + 1 < data.Length && data[pos + 1] == '<')
+            {
+                pos += 2;
+                SPdfDict dict = new SPdfDict();
+                while (true)
+                {
+                    SkipWs(data, ref pos);
+                    if (pos >= data.Length) break;
+                    if (data[pos] == '>' && pos + 1 < data.Length && data[pos + 1] == '>') { pos += 2; break; }
+                    SPdfName key = ParseName(data, ref pos);
+                    if (key == null) break;
+                    SPdfObj val = ParseObject(data, ref pos);
+                    if (val != null) dict.Set(key.Name, val);
+                }
+                return dict;
+            }
+            return ParseHexString(data, ref pos);
+        }
+        if (b == '[')
+        {
+            pos++;
+            SPdfArray arr = new SPdfArray();
+            while (true)
+            {
+                SkipWs(data, ref pos);
+                if (pos >= data.Length) break;
+                if (data[pos] == ']') { pos++; break; }
+                SPdfObj item = ParseObject(data, ref pos);
+                if (item == null) break;
+                arr.Items.Add(item);
+            }
+            return arr;
+        }
+
+        string tok = ReadToken(data, ref pos);
+        if (tok == "null") return SPdfNull.Instance;
+        if (tok == "true") return new SPdfBool(true);
+        if (tok == "false") return new SPdfBool(false);
+
+        long iv;
+        if (long.TryParse(tok, NumberStyles.Integer, CultureInfo.InvariantCulture, out iv))
+        {
+            int save = pos;
+            SkipWs(data, ref pos);
+            string tok2 = ReadToken(data, ref pos);
+            long gen;
+            if (long.TryParse(tok2, NumberStyles.Integer, CultureInfo.InvariantCulture, out gen))
+            {
+                SkipWs(data, ref pos);
+                string tok3 = ReadToken(data, ref pos);
+                if (tok3 == "R") return new SPdfRef((int)iv, (int)gen);
+            }
+            pos = save;
+            return new SPdfInt(iv);
+        }
+        double dv;
+        if (double.TryParse(tok, NumberStyles.Float, CultureInfo.InvariantCulture, out dv))
+            return new SPdfReal(dv);
+        return SPdfNull.Instance;
+    }
+
+    private static SPdfName ParseName(byte[] data, ref int pos)
+    {
+        if (pos >= data.Length || data[pos] != '/') return null;
+        pos++;
+        using (MemoryStream ms = new MemoryStream())
+        {
+            while (pos < data.Length && !IsDelimiterOrWs(data[pos]))
+            {
+                if (data[pos] == '#' && pos + 2 < data.Length)
+                {
+                    int h1 = HexVal(data[pos + 1]);
+                    int h2 = HexVal(data[pos + 2]);
+                    if (h1 >= 0 && h2 >= 0) { ms.WriteByte((byte)((h1 << 4) | h2)); pos += 3; continue; }
+                }
+                ms.WriteByte(data[pos++]);
+            }
+            return new SPdfName(Encoding.UTF8.GetString(ms.ToArray()));
+        }
+    }
+
+    private static SPdfString ParseLiteralString(byte[] data, ref int pos)
+    {
+        pos++;
+        using (MemoryStream ms = new MemoryStream())
+        {
+            int depth = 1;
+            while (pos < data.Length && depth > 0)
+            {
+                byte b = data[pos++];
+                if (b == '\\')
+                {
+                    if (pos >= data.Length) break;
+                    byte nb = data[pos++];
+                    if (nb == 'n') ms.WriteByte((byte)'\n');
+                    else if (nb == 'r') ms.WriteByte((byte)'\r');
+                    else if (nb == 't') ms.WriteByte((byte)'\t');
+                    else if (nb == 'b') ms.WriteByte((byte)'\b');
+                    else if (nb == 'f') ms.WriteByte((byte)'\f');
+                    else if (nb == '\r') { if (pos < data.Length && data[pos] == '\n') pos++; }
+                    else if (nb == '\n') { }
+                    else if (nb >= '0' && nb <= '7')
+                    {
+                        int oct = nb - '0';
+                        for (int k = 0; k < 2 && pos < data.Length && data[pos] >= '0' && data[pos] <= '7'; k++)
+                            oct = (oct << 3) | (data[pos++] - '0');
+                        ms.WriteByte((byte)(oct & 0xFF));
+                    }
+                    else ms.WriteByte(nb);
+                }
+                else if (b == '(') { depth++; ms.WriteByte(b); }
+                else if (b == ')') { depth--; if (depth > 0) ms.WriteByte(b); }
+                else ms.WriteByte(b);
+            }
+            return new SPdfString(ms.ToArray(), false);
+        }
+    }
+
+    private static SPdfString ParseHexString(byte[] data, ref int pos)
+    {
+        pos++;
+        using (MemoryStream ms = new MemoryStream())
+        {
+            int hi = -1;
+            while (pos < data.Length)
+            {
+                byte b = data[pos++];
+                if (b == '>') break;
+                int v = HexVal(b);
+                if (v < 0) continue;
+                if (hi < 0) hi = v;
+                else { ms.WriteByte((byte)((hi << 4) | v)); hi = -1; }
+            }
+            if (hi >= 0) ms.WriteByte((byte)(hi << 4));
+            return new SPdfString(ms.ToArray(), true);
+        }
+    }
+
+    private static int HexVal(byte b)
+    {
+        if (b >= '0' && b <= '9') return b - '0';
+        if (b >= 'a' && b <= 'f') return b - 'a' + 10;
+        if (b >= 'A' && b <= 'F') return b - 'A' + 10;
+        return -1;
+    }
+
+    private static void SkipWs(byte[] data, ref int pos)
+    {
+        while (pos < data.Length)
+        {
+            byte b = data[pos];
+            if (b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0 || b == 12) pos++;
+            else if (b == '%') { while (pos < data.Length && data[pos] != '\n' && data[pos] != '\r') pos++; }
+            else break;
+        }
+    }
+
+    private static bool IsDelimiterOrWs(byte b)
+    {
+        return b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0 || b == 12 ||
+               b == '(' || b == ')' || b == '<' || b == '>' || b == '[' || b == ']' ||
+               b == '{' || b == '}' || b == '/' || b == '%';
+    }
+
+    private static string ReadToken(byte[] data, ref int pos)
+    {
+        int start = pos;
+        while (pos < data.Length && !IsDelimiterOrWs(data[pos])) pos++;
+        return Encoding.ASCII.GetString(data, start, pos - start);
+    }
+
+    private static long ReadIntAt(byte[] data, ref int pos)
+    {
+        string tok = ReadToken(data, ref pos);
+        long v;
+        return long.TryParse(tok, NumberStyles.Integer, CultureInfo.InvariantCulture, out v) ? v : 0;
+    }
+
+    private static long ReadBigEndian(byte[] data, int off, int len)
+    {
+        long v = 0;
+        for (int i = 0; i < len; i++) v = (v << 8) | data[off + i];
+        return v;
+    }
+
+    private static bool MatchAscii(byte[] data, int pos, string s)
+    {
+        if (pos < 0 || pos + s.Length > data.Length) return false;
+        for (int i = 0; i < s.Length; i++) if (data[pos + i] != (byte)s[i]) return false;
+        return true;
+    }
+
+    private static int FindLastAscii(byte[] data, string s)
+    {
+        for (int i = data.Length - s.Length; i >= 0; i--)
+            if (MatchAscii(data, i, s)) return i;
+        return -1;
+    }
+
+    private static int FindAsciiFrom(byte[] data, int start, string s)
+    {
+        for (int i = Math.Max(0, start); i <= data.Length - s.Length; i++)
+            if (MatchAscii(data, i, s)) return i;
+        return -1;
+    }
+}
+
+public static class ExcelSheetPdfMerger
+{
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    public static int GetProcessIdForHwnd(long hwnd)
+    {
+        try
+        {
+            uint pid = 0;
+            GetWindowThreadProcessId(new IntPtr(hwnd), out pid);
+            return (int)pid;
+        }
+        catch { return 0; }
+    }
+
+    private sealed class SheetPageEntry
+    {
+        public string WorkbookName;
+        public string SheetName;
+        public int InputIndex;
+        public SPdfDoc SourceDoc;
+        public int SourcePageObjNum;
+        public long EstimatedBytes;
+    }
+
+    private sealed class LoadedSheet
+    {
+        public ExcelSheetPdfInput Input;
+        public SPdfDoc Doc;
+        public List<int> PageObjNums = new List<int>();
+        public int DroppedBlankPages = 0;
+        public long EstimatedBytes = 0;
+    }
+
+    public static ExcelSheetPdfResult MergeAndSplit(string outDir, string baseName, List<ExcelSheetPdfInput> inputs, ExcelSheetPdfOptions opt)
+    {
+        if (opt == null) opt = new ExcelSheetPdfOptions();
+        ExcelSheetPdfResult result = new ExcelSheetPdfResult();
+        if (!Directory.Exists(outDir)) Directory.CreateDirectory(outDir);
+
+        List<LoadedSheet> loaded = new List<LoadedSheet>();
+        for (int i = 0; i < inputs.Count; i++)
+        {
+            ExcelSheetPdfInput inp = inputs[i];
+            if (inp == null) continue;
+            if (!string.Equals(inp.Status, "OK", StringComparison.Ordinal) || string.IsNullOrEmpty(inp.TempPdfPath) || !File.Exists(inp.TempPdfPath))
+            {
+                result.SkippedSheetCount++;
+                ExcelSheetPdfIndexRow skipRow = new ExcelSheetPdfIndexRow();
+                skipRow.PdfFileName = "";
+                skipRow.WorkbookName = inp.WorkbookName ?? "";
+                skipRow.SheetName = inp.SheetName ?? "";
+                skipRow.StartPage = 0;
+                skipRow.PageCount = 0;
+                skipRow.RawSizeKB = Math.Round(inp.RawBytes / 1024.0, 1);
+                skipRow.Status = string.IsNullOrEmpty(inp.Status) ? "スキップ" : inp.Status;
+                result.IndexRows.Add(skipRow);
+                continue;
+            }
+
+            try
+            {
+                byte[] pdfBytes = File.ReadAllBytes(inp.TempPdfPath);
+                inp.RawBytes = pdfBytes.Length;
+                result.TotalRawBytes += pdfBytes.Length;
+                SPdfDoc doc = SPdfDoc.Load(pdfBytes);
+
+                int optImgs = OptimizeDoc(doc, opt);
+                result.OptimizedImageCount += optImgs;
+
+                List<int> pageNums = CollectPageObjNums(doc);
+                List<int> keptPages = new List<int>();
+                int dropped = 0;
+                if (opt.DropBlankPages && pageNums.Count > 1)
+                {
+                    for (int p = 0; p < pageNums.Count; p++)
+                    {
+                        if (IsPageBlank(doc, pageNums[p])) dropped++;
+                        else keptPages.Add(pageNums[p]);
+                    }
+                    if (keptPages.Count == 0 && pageNums.Count > 0)
+                    {
+                        keptPages.Add(pageNums[0]);
+                        dropped = pageNums.Count - 1;
+                    }
+                }
+                else
+                {
+                    keptPages.AddRange(pageNums);
+                }
+
+                result.DroppedBlankPageCount += dropped;
+                LoadedSheet ls = new LoadedSheet();
+                ls.Input = inp;
+                ls.Doc = doc;
+                ls.PageObjNums = keptPages;
+                ls.DroppedBlankPages = dropped;
+                ls.EstimatedBytes = EstimateDocStreamBytes(doc);
+                loaded.Add(ls);
+                result.ExportedSheetCount++;
+            }
+            catch (Exception ex)
+            {
+                result.SkippedSheetCount++;
+                ExcelSheetPdfIndexRow errRow = new ExcelSheetPdfIndexRow();
+                errRow.PdfFileName = "";
+                errRow.WorkbookName = inp.WorkbookName ?? "";
+                errRow.SheetName = inp.SheetName ?? "";
+                errRow.StartPage = 0;
+                errRow.PageCount = 0;
+                errRow.RawSizeKB = Math.Round(inp.RawBytes / 1024.0, 1);
+                errRow.Status = "エラー: " + ex.Message;
+                result.IndexRows.Add(errRow);
+            }
+        }
+
+        // Flatten to page entries
+        List<SheetPageEntry> allEntries = new List<SheetPageEntry>();
+        for (int i = 0; i < loaded.Count; i++)
+        {
+            LoadedSheet ls = loaded[i];
+            long perPageEst = ls.PageObjNums.Count > 0 ? Math.Max(4096, ls.EstimatedBytes / ls.PageObjNums.Count) : 4096;
+            for (int p = 0; p < ls.PageObjNums.Count; p++)
+            {
+                SheetPageEntry e = new SheetPageEntry();
+                e.WorkbookName = ls.Input.WorkbookName ?? "";
+                e.SheetName = ls.Input.SheetName ?? "";
+                e.InputIndex = i;
+                e.SourceDoc = ls.Doc;
+                e.SourcePageObjNum = ls.PageObjNums[p];
+                e.EstimatedBytes = perPageEst;
+                allEntries.Add(e);
+            }
+        }
+
+        // Build parts respecting MaxPages and MaxSizeMB
+        int maxPages = opt.MaxPages > 0 ? opt.MaxPages : int.MaxValue;
+        long maxBytes = opt.MaxSizeMB > 0 ? (long)(opt.MaxSizeMB * 1024.0 * 1024.0) : long.MaxValue;
+
+        List<List<SheetPageEntry>> partsEntries = new List<List<SheetPageEntry>>();
+        List<byte[]> partsBytes = new List<byte[]>();
+
+        int idx = 0;
+        while (idx < allEntries.Count)
+        {
+            int take = Math.Min(maxPages, allEntries.Count - idx);
+            if (take < 1) take = 1;
+
+            // If we have size limit, trim take if needed
+            List<SheetPageEntry> slice = allEntries.GetRange(idx, take);
+            int dedupCount = 0;
+            byte[] built = BuildPartPdf(slice, out dedupCount);
+
+            if (maxBytes < long.MaxValue && built.Length > maxBytes && slice.Count > 1)
+            {
+                // Binary search largest count <= take that fits in maxBytes (minimum 1)
+                int lo = 1;
+                int hi = slice.Count - 1;
+                int best = 1;
+                byte[] bestBytes = null;
+                int bestDedup = 0;
+                while (lo <= hi)
+                {
+                    int mid = (lo + hi) / 2;
+                    int dTmp = 0;
+                    byte[] cand = BuildPartPdf(allEntries.GetRange(idx, mid), out dTmp);
+                    if (cand.Length <= maxBytes)
+                    {
+                        best = mid;
+                        bestBytes = cand;
+                        bestDedup = dTmp;
+                        lo = mid + 1;
+                    }
+                    else
+                    {
+                        hi = mid - 1;
+                    }
+                }
+                if (bestBytes == null)
+                {
+                    bestBytes = BuildPartPdf(allEntries.GetRange(idx, 1), out bestDedup);
+                    best = 1;
+                }
+                slice = allEntries.GetRange(idx, best);
+                built = bestBytes;
+                dedupCount = bestDedup;
+            }
+
+            result.DedupedStreamCount += dedupCount;
+            partsEntries.Add(slice);
+            partsBytes.Add(built);
+            idx += slice.Count;
+        }
+
+        // Write PDF files & populate index rows
+        bool multi = partsBytes.Count > 1;
+        for (int p = 0; p < partsBytes.Count; p++)
+        {
+            string fileName = multi
+                ? string.Format(CultureInfo.InvariantCulture, "{0}_part{1:D2}.pdf", baseName, p + 1)
+                : baseName + ".pdf";
+            string fullPath = Path.Combine(outDir, fileName);
+            File.WriteAllBytes(fullPath, partsBytes[p]);
+            result.WrittenPdfPaths.Add(fullPath);
+            result.TotalOutputBytes += partsBytes[p].Length;
+            result.TotalPages += partsEntries[p].Count;
+
+            // Group consecutive entries by InputIndex for index CSV
+            List<SheetPageEntry> pe = partsEntries[p];
+            int k = 0;
+            while (k < pe.Count)
+            {
+                int inIdx = pe[k].InputIndex;
+                int startPage = k + 1;
+                int count = 0;
+                while (k < pe.Count && pe[k].InputIndex == inIdx)
+                {
+                    count++;
+                    k++;
+                }
+                LoadedSheet ls = loaded[inIdx];
+                ExcelSheetPdfIndexRow row = new ExcelSheetPdfIndexRow();
+                row.PdfFileName = fileName;
+                row.WorkbookName = ls.Input.WorkbookName ?? "";
+                row.SheetName = ls.Input.SheetName ?? "";
+                row.StartPage = startPage;
+                row.PageCount = count;
+                row.RawSizeKB = Math.Round(ls.Input.RawBytes / 1024.0, 1);
+                string st = "OK";
+                if (!string.IsNullOrEmpty(ls.Input.Note)) st += "（" + ls.Input.Note + "）";
+                if (ls.DroppedBlankPages > 0) st += "（空白" + ls.DroppedBlankPages.ToString(CultureInfo.InvariantCulture) + "頁除外）";
+                row.Status = st;
+                result.IndexRows.Add(row);
+            }
+        }
+
+        // Write sheets_pdf_index.csv (UTF-8 BOM)
+        string csvPath = Path.Combine(outDir, "sheets_pdf_index.csv");
+        StringBuilder sb = new StringBuilder();
+        sb.AppendLine("PDFファイル,ブック名,シート名,開始ページ,ページ数,元PDFサイズKB,状態");
+        for (int i = 0; i < result.IndexRows.Count; i++)
+        {
+            ExcelSheetPdfIndexRow r = result.IndexRows[i];
+            sb.Append(CsvEsc(r.PdfFileName)).Append(',')
+              .Append(CsvEsc(r.WorkbookName)).Append(',')
+              .Append(CsvEsc(r.SheetName)).Append(',')
+              .Append(r.StartPage.ToString(CultureInfo.InvariantCulture)).Append(',')
+              .Append(r.PageCount.ToString(CultureInfo.InvariantCulture)).Append(',')
+              .Append(r.RawSizeKB.ToString("0.0", CultureInfo.InvariantCulture)).Append(',')
+              .AppendLine(CsvEsc(r.Status));
+        }
+        File.WriteAllText(csvPath, sb.ToString(), new UTF8Encoding(true));
+        result.IndexCsvPath = csvPath;
+        return result;
+    }
+
+    private static string CsvEsc(string s)
+    {
+        if (s == null) return "";
+        if (s.IndexOfAny(new char[] { ',', '"', '\r', '\n' }) >= 0)
+            return "\"" + s.Replace("\"", "\"\"") + "\"";
+        return s;
+    }
+
+    private static long EstimateDocStreamBytes(SPdfDoc doc)
+    {
+        long total = 4096;
+        foreach (KeyValuePair<int, SPdfObj> kv in doc.Objects)
+        {
+            SPdfStream stm = kv.Value as SPdfStream;
+            if (stm != null && stm.Data != null) total += stm.Data.Length;
+        }
+        return total;
+    }
+
+    private static List<int> CollectPageObjNums(SPdfDoc doc)
+    {
+        List<int> pages = new List<int>();
+        SPdfRef rootRef = doc.Trailer.Get("Root") as SPdfRef;
+        if (rootRef == null) return pages;
+        SPdfDict catalog = doc.Resolve(rootRef) as SPdfDict;
+        if (catalog == null) return pages;
+        SPdfRef pagesRef = catalog.Get("Pages") as SPdfRef;
+        if (pagesRef == null) return pages;
+
+        SPdfDict inherited = new SPdfDict();
+        WalkPagesTree(doc, pagesRef.ObjNum, inherited, pages, new HashSet<int>());
+        return pages;
+    }
+
+    private static void WalkPagesTree(SPdfDoc doc, int nodeObjNum, SPdfDict inherited, List<int> outPages, HashSet<int> visited)
+    {
+        if (visited.Contains(nodeObjNum)) return;
+        visited.Add(nodeObjNum);
+        SPdfDict node = doc.GetObject(nodeObjNum) as SPdfDict;
+        if (node == null) return;
+
+        SPdfName typeName = node.Get("Type") as SPdfName;
+        string t = typeName != null ? typeName.Name : "";
+
+        SPdfDict curInh = new SPdfDict();
+        string[] inhKeys = new string[] { "Resources", "MediaBox", "CropBox", "Rotate" };
+        for (int i = 0; i < inhKeys.Length; i++)
+        {
+            SPdfObj v = node.Get(inhKeys[i]) ?? inherited.Get(inhKeys[i]);
+            if (v != null) curInh.Set(inhKeys[i], v);
+        }
+
+        if (t == "Page")
+        {
+            for (int i = 0; i < inhKeys.Length; i++)
+            {
+                if (node.Get(inhKeys[i]) == null && curInh.Get(inhKeys[i]) != null)
+                    node.Set(inhKeys[i], curInh.Get(inhKeys[i]));
+            }
+            outPages.Add(nodeObjNum);
+            return;
+        }
+
+        SPdfArray kids = doc.Resolve(node.Get("Kids")) as SPdfArray;
+        if (kids != null)
+        {
+            for (int i = 0; i < kids.Items.Count; i++)
+            {
+                SPdfRef kr = kids.Items[i] as SPdfRef;
+                if (kr != null) WalkPagesTree(doc, kr.ObjNum, curInh, outPages, visited);
+            }
+        }
+    }
+
+    private static bool IsPageBlank(SPdfDoc doc, int pageObjNum)
+    {
+        try
+        {
+            SPdfDict page = doc.GetObject(pageObjNum) as SPdfDict;
+            if (page == null) return false;
+            SPdfObj contentsObj = page.Get("Contents");
+            if (contentsObj == null) return true;
+
+            List<SPdfStream> streams = new List<SPdfStream>();
+            SPdfObj resolved = doc.Resolve(contentsObj);
+            if (resolved is SPdfStream) streams.Add((SPdfStream)resolved);
+            else if (resolved is SPdfArray)
+            {
+                SPdfArray arr = (SPdfArray)resolved;
+                for (int i = 0; i < arr.Items.Count; i++)
+                {
+                    SPdfStream s = doc.Resolve(arr.Items[i]) as SPdfStream;
+                    if (s != null) streams.Add(s);
+                }
+            }
+            if (streams.Count == 0) return true;
+
+            StringBuilder combined = new StringBuilder();
+            for (int i = 0; i < streams.Count; i++)
+            {
+                byte[] dec = SPdfDoc.DecodeStream(streams[i]);
+                combined.Append(Encoding.GetEncoding("iso-8859-1").GetString(dec));
+                combined.Append('\n');
+            }
+            string cs = combined.ToString();
+            if (string.IsNullOrWhiteSpace(cs)) return true;
+
+            // Keep page if it draws any text or any XObject (image/form)
+            if (HasPdfOperator(cs, "Tj") || HasPdfOperator(cs, "TJ") ||
+                HasPdfOperator(cs, "'") || HasPdfOperator(cs, "\"") ||
+                HasPdfOperator(cs, "Do"))
+                return false;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool HasPdfOperator(string cs, string op)
+    {
+        int idx = 0;
+        while ((idx = cs.IndexOf(op, idx, StringComparison.Ordinal)) >= 0)
+        {
+            bool leftOk = (idx == 0) || IsOpBoundary(cs[idx - 1]);
+            int end = idx + op.Length;
+            bool rightOk = (end >= cs.Length) || IsOpBoundary(cs[end]);
+            if (leftOk && rightOk) return true;
+            idx = end;
+        }
+        return false;
+    }
+
+    private static bool IsOpBoundary(char c)
+    {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ')' || c == ']' || c == '>';
+    }
+
+    private static int OptimizeDoc(SPdfDoc doc, ExcelSheetPdfOptions opt)
+    {
+        int optimizedImages = 0;
+        List<int> ids = new List<int>(doc.Objects.Keys);
+
+        for (int i = 0; i < ids.Count; i++)
+        {
+            SPdfStream stm = doc.Objects[ids[i]] as SPdfStream;
+            if (stm == null || stm.Data == null || stm.Data.Length == 0) continue;
+
+            // 1. Compress uncompressed streams > 64 bytes
+            if (stm.Dict.Get("Filter") == null && stm.Data.Length > 64)
+            {
+                try
+                {
+                    byte[] compressed = SPdfDoc.FlateCompress(stm.Data);
+                    if (compressed.Length < stm.Data.Length)
+                    {
+                        stm.Data = compressed;
+                        stm.Dict.Set("Filter", new SPdfName("FlateDecode"));
+                        stm.Dict.Set("Length", new SPdfInt(compressed.Length));
+                    }
+                }
+                catch { }
+            }
+
+            // 2. Optimize large raster FlateDecode Image XObjects
+            if (!opt.OptimizeImages) continue;
+            try
+            {
+                SPdfName sub = stm.Dict.Get("Subtype") as SPdfName;
+                if (sub == null || sub.Name != "Image") continue;
+                SPdfBool imgMask = stm.Dict.Get("ImageMask") as SPdfBool;
+                if (imgMask != null && imgMask.Value) continue;
+                SPdfName filt = stm.Dict.Get("Filter") as SPdfName;
+                if (filt == null || filt.Name != "FlateDecode") continue;
+
+                SPdfInt wObj = stm.Dict.Get("Width") as SPdfInt;
+                SPdfInt hObj = stm.Dict.Get("Height") as SPdfInt;
+                SPdfInt bpcObj = stm.Dict.Get("BitsPerComponent") as SPdfInt;
+                SPdfName csObj = doc.Resolve(stm.Dict.Get("ColorSpace")) as SPdfName;
+                if (wObj == null || hObj == null || bpcObj == null || csObj == null) continue;
+                if (bpcObj.Value != 8) continue;
+
+                int w = (int)wObj.Value;
+                int h = (int)hObj.Value;
+                int channels = csObj.Name == "DeviceRGB" ? 3 : (csObj.Name == "DeviceGray" ? 1 : 0);
+                if (channels == 0 || w < 64 || h < 64) continue;
+
+                bool oversize = (opt.MaxImageWidthPx > 0 && w > opt.MaxImageWidthPx);
+                if (stm.Data.Length < 16384 && !oversize) continue;
+
+                // Inspect SMask (Excel 16.0 emits all-255 opaque SMask for PNGs!)
+                bool hasRealTransparency = false;
+                bool removeOpaqueSMask = false;
+                long smaskBytesSaved = 0;
+                SPdfObj smaskObj = stm.Dict.Get("SMask");
+                if (smaskObj != null)
+                {
+                    SPdfStream smStm = doc.Resolve(smaskObj) as SPdfStream;
+                    if (smStm != null)
+                    {
+                        byte[] alpha = SPdfDoc.DecodeStream(smStm);
+                        bool allOpaque = (alpha != null && alpha.Length == w * h);
+                        if (allOpaque)
+                        {
+                            for (int a = 0; a < alpha.Length; a++)
+                            {
+                                if (alpha[a] != 255) { allOpaque = false; break; }
+                            }
+                        }
+                        if (allOpaque)
+                        {
+                            removeOpaqueSMask = true;
+                            smaskBytesSaved = smStm.Data.Length;
+                        }
+                        else
+                        {
+                            hasRealTransparency = true;
+                        }
+                    }
+                    else
+                    {
+                        hasRealTransparency = true;
+                    }
+                }
+
+                byte[] pixels = SPdfDoc.DecodeStream(stm);
+                if (pixels == null || pixels.Length != w * h * channels) continue;
+
+                int newW = w;
+                int newH = h;
+                if (!hasRealTransparency && opt.MaxImageWidthPx > 0 && w > opt.MaxImageWidthPx)
+                {
+                    newW = opt.MaxImageWidthPx;
+                    newH = Math.Max(1, (int)Math.Round(h * ((double)newW / (double)w)));
+                }
+
+                byte[] jpeg = EncodeRawPixelsToJpeg(pixels, w, h, channels, newW, newH, opt.JpegQuality);
+                if (jpeg != null && jpeg.Length < stm.Data.Length + smaskBytesSaved)
+                {
+                    stm.Data = jpeg;
+                    stm.Dict.Set("Filter", new SPdfName("DCTDecode"));
+                    stm.Dict.Set("ColorSpace", new SPdfName("DeviceRGB"));
+                    stm.Dict.Set("BitsPerComponent", new SPdfInt(8));
+                    stm.Dict.Set("Width", new SPdfInt(newW));
+                    stm.Dict.Set("Height", new SPdfInt(newH));
+                    stm.Dict.Set("Length", new SPdfInt(jpeg.Length));
+                    stm.Dict.Remove("DecodeParms");
+                    if (removeOpaqueSMask) stm.Dict.Remove("SMask");
+                    optimizedImages++;
+                }
+            }
+            catch { }
+        }
+
+        return optimizedImages;
+    }
+
+    private static byte[] EncodeRawPixelsToJpeg(byte[] pixels, int w, int h, int channels, int outW, int outH, int quality)
+    {
+        if (quality < 30) quality = 30;
+        if (quality > 98) quality = 98;
+
+        using (Bitmap src = new Bitmap(w, h, PixelFormat.Format24bppRgb))
+        {
+            BitmapData bd = src.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format24bppRgb);
+            try
+            {
+                int stride = bd.Stride;
+                byte[] rowBuf = new byte[stride];
+                for (int y = 0; y < h; y++)
+                {
+                    int srcRow = y * w * channels;
+                    if (channels == 3)
+                    {
+                        for (int x = 0; x < w; x++)
+                        {
+                            // PDF is RGB, GDI+ Format24bppRgb is BGR
+                            rowBuf[x * 3 + 0] = pixels[srcRow + x * 3 + 2];
+                            rowBuf[x * 3 + 1] = pixels[srcRow + x * 3 + 1];
+                            rowBuf[x * 3 + 2] = pixels[srcRow + x * 3 + 0];
+                        }
+                    }
+                    else
+                    {
+                        for (int x = 0; x < w; x++)
+                        {
+                            byte g = pixels[srcRow + x];
+                            rowBuf[x * 3 + 0] = g;
+                            rowBuf[x * 3 + 1] = g;
+                            rowBuf[x * 3 + 2] = g;
+                        }
+                    }
+                    Marshal.Copy(rowBuf, 0, IntPtr.Add(bd.Scan0, y * stride), stride);
+                }
+            }
+            finally
+            {
+                src.UnlockBits(bd);
+            }
+
+            Bitmap target = src;
+            Bitmap resized = null;
+            try
+            {
+                if (outW != w || outH != h)
+                {
+                    resized = new Bitmap(outW, outH, PixelFormat.Format24bppRgb);
+                    using (Graphics g = Graphics.FromImage(resized))
+                    {
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.SmoothingMode = SmoothingMode.HighQuality;
+                        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                        g.DrawImage(src, 0, 0, outW, outH);
+                    }
+                    target = resized;
+                }
+
+                ImageCodecInfo jpgCodec = null;
+                ImageCodecInfo[] codecs = ImageCodecInfo.GetImageEncoders();
+                for (int i = 0; i < codecs.Length; i++)
+                {
+                    if (codecs[i].FormatID == ImageFormat.Jpeg.Guid) { jpgCodec = codecs[i]; break; }
+                }
+                if (jpgCodec == null) return null;
+
+                using (EncoderParameters ep = new EncoderParameters(1))
+                using (MemoryStream ms = new MemoryStream())
+                {
+                    ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
+                    target.Save(ms, jpgCodec, ep);
+                    return ms.ToArray();
+                }
+            }
+            finally
+            {
+                if (resized != null) resized.Dispose();
+            }
+        }
+    }
+
+    private static byte[] BuildPartPdf(List<SheetPageEntry> entries, out int dedupedStreams)
+    {
+        dedupedStreams = 0;
+        SPdfDoc outDoc = new SPdfDoc();
+
+        // Reserve 1: Catalog, 2: Pages, 3: Outlines
+        SPdfDict catalog = new SPdfDict();
+        catalog.Set("Type", new SPdfName("Catalog"));
+        catalog.Set("Pages", new SPdfRef(2, 0));
+        catalog.Set("Outlines", new SPdfRef(3, 0));
+        catalog.Set("PageMode", new SPdfName("UseOutlines"));
+        outDoc.Objects[1] = catalog;
+
+        SPdfDict pagesDict = new SPdfDict();
+        pagesDict.Set("Type", new SPdfName("Pages"));
+        SPdfArray kidsArr = new SPdfArray();
+        pagesDict.Set("Kids", kidsArr);
+        outDoc.Objects[2] = pagesDict;
+
+        SPdfDict outlinesDict = new SPdfDict();
+        outlinesDict.Set("Type", new SPdfName("Outlines"));
+        outDoc.Objects[3] = outlinesDict;
+
+
+        Dictionary<SPdfDoc, Dictionary<int, int>> docObjMaps = new Dictionary<SPdfDoc, Dictionary<int, int>>();
+        Dictionary<string, int> streamDedupMap = new Dictionary<string, int>(StringComparer.Ordinal);
+        List<int> finalPageObjNums = new List<int>();
+
+        using (SHA256 sha = SHA256.Create())
+        {
+            for (int i = 0; i < entries.Count; i++)
+            {
+                SheetPageEntry e = entries[i];
+                Dictionary<int, int> objMap;
+                if (!docObjMaps.TryGetValue(e.SourceDoc, out objMap))
+                {
+                    objMap = new Dictionary<int, int>();
+                    docObjMaps[e.SourceDoc] = objMap;
+                }
+
+                int newPageId = ImportPageObject(e.SourceDoc, e.SourcePageObjNum, outDoc, objMap, streamDedupMap, sha, ref dedupedStreams);
+                finalPageObjNums.Add(newPageId);
+                kidsArr.Items.Add(new SPdfRef(newPageId, 0));
+            }
+        }
+
+        pagesDict.Set("Count", new SPdfInt(finalPageObjNums.Count));
+        BuildHierarchicalOutlines(outDoc, outlinesDict, entries, finalPageObjNums);
+        outDoc.Trailer.Set("Root", new SPdfRef(1, 0));
+        return outDoc.SaveBytes();
+    }
+
+    private static int ImportPageObject(
+        SPdfDoc srcDoc, int srcPageId, SPdfDoc dstDoc,
+        Dictionary<int, int> objMap, Dictionary<string, int> streamDedupMap,
+        SHA256 sha, ref int dedupCount)
+    {
+        SPdfDict srcPage = srcDoc.GetObject(srcPageId) as SPdfDict;
+        int newPageId = dstDoc.AllocateObjNum();
+        objMap[srcPageId] = newPageId;
+
+        SPdfDict newPage = new SPdfDict();
+        if (srcPage != null)
+        {
+            for (int i = 0; i < srcPage.Keys.Count; i++)
+            {
+                string k = srcPage.Keys[i];
+                if (k == "Parent" || k == "StructParents" || k == "B") continue;
+                SPdfObj v = srcPage.Get(k);
+                if (v == null) continue;
+                newPage.Set(k, CloneAndRemap(srcDoc, v, dstDoc, objMap, streamDedupMap, sha, ref dedupCount));
+            }
+        }
+        newPage.Set("Type", new SPdfName("Page"));
+        newPage.Set("Parent", new SPdfRef(2, 0));
+        dstDoc.Objects[newPageId] = newPage;
+        return newPageId;
+    }
+
+    private static int ImportIndirectObject(
+        SPdfDoc srcDoc, int srcObjId, SPdfDoc dstDoc,
+        Dictionary<int, int> objMap, Dictionary<string, int> streamDedupMap,
+        SHA256 sha, ref int dedupCount)
+    {
+        int existing;
+        if (objMap.TryGetValue(srcObjId, out existing)) return existing;
+
+        SPdfObj srcObj = srcDoc.GetObject(srcObjId);
+        if (srcObj == null)
+        {
+            int nullId = dstDoc.AddObject(SPdfNull.Instance);
+            objMap[srcObjId] = nullId;
+            return nullId;
+        }
+
+        // Deduplicate self-contained large streams (>= 4096 bytes, no indirect refs in dict)
+        SPdfStream srcStm = srcObj as SPdfStream;
+        if (srcStm != null && srcStm.Data != null && srcStm.Data.Length >= 4096 && !DictContainsRef(srcStm.Dict))
+        {
+            string key = ComputeStreamHash(srcStm, sha);
+            int dupId;
+            if (streamDedupMap.TryGetValue(key, out dupId))
+            {
+                objMap[srcObjId] = dupId;
+                dedupCount++;
+                return dupId;
+            }
+            int newId = dstDoc.AllocateObjNum();
+            objMap[srcObjId] = newId;
+            SPdfStream clonedStm = new SPdfStream();
+            clonedStm.Dict = (SPdfDict)CloneAndRemap(srcDoc, srcStm.Dict, dstDoc, objMap, streamDedupMap, sha, ref dedupCount);
+            clonedStm.Data = srcStm.Data;
+            dstDoc.Objects[newId] = clonedStm;
+            streamDedupMap[key] = newId;
+            return newId;
+        }
+
+        int allocId = dstDoc.AllocateObjNum();
+        objMap[srcObjId] = allocId;
+        dstDoc.Objects[allocId] = CloneAndRemap(srcDoc, srcObj, dstDoc, objMap, streamDedupMap, sha, ref dedupCount);
+        return allocId;
+    }
+
+    private static bool DictContainsRef(SPdfObj obj)
+    {
+        if (obj is SPdfRef) return true;
+        if (obj is SPdfArray)
+        {
+            SPdfArray a = (SPdfArray)obj;
+            for (int i = 0; i < a.Items.Count; i++) if (DictContainsRef(a.Items[i])) return true;
+        }
+        else if (obj is SPdfDict)
+        {
+            SPdfDict d = (SPdfDict)obj;
+            for (int i = 0; i < d.Keys.Count; i++) if (DictContainsRef(d.Get(d.Keys[i]))) return true;
+        }
+        return false;
+    }
+
+    private static string ComputeStreamHash(SPdfStream stm, SHA256 sha)
+    {
+        using (MemoryStream ms = new MemoryStream())
+        {
+            stm.Dict.WriteTo(ms);
+            ms.WriteByte(0);
+            ms.Write(stm.Data, 0, stm.Data.Length);
+            byte[] h = sha.ComputeHash(ms.ToArray());
+            return Convert.ToBase64String(h);
+        }
+    }
+
+    private static SPdfObj CloneAndRemap(
+        SPdfDoc srcDoc, SPdfObj obj, SPdfDoc dstDoc,
+        Dictionary<int, int> objMap, Dictionary<string, int> streamDedupMap,
+        SHA256 sha, ref int dedupCount)
+    {
+        if (obj == null || obj is SPdfNull) return SPdfNull.Instance;
+        if (obj is SPdfBool) return new SPdfBool(((SPdfBool)obj).Value);
+        if (obj is SPdfInt) return new SPdfInt(((SPdfInt)obj).Value);
+        if (obj is SPdfReal) return new SPdfReal(((SPdfReal)obj).Value);
+        if (obj is SPdfName) return new SPdfName(((SPdfName)obj).Name);
+        if (obj is SPdfString)
+        {
+            SPdfString s = (SPdfString)obj;
+            return new SPdfString(s.Bytes, s.IsHex);
+        }
+        if (obj is SPdfRef)
+        {
+            int newId = ImportIndirectObject(srcDoc, ((SPdfRef)obj).ObjNum, dstDoc, objMap, streamDedupMap, sha, ref dedupCount);
+            return new SPdfRef(newId, 0);
+        }
+        if (obj is SPdfArray)
+        {
+            SPdfArray srcArr = (SPdfArray)obj;
+            SPdfArray dstArr = new SPdfArray();
+            for (int i = 0; i < srcArr.Items.Count; i++)
+                dstArr.Items.Add(CloneAndRemap(srcDoc, srcArr.Items[i], dstDoc, objMap, streamDedupMap, sha, ref dedupCount));
+            return dstArr;
+        }
+        if (obj is SPdfDict)
+        {
+            SPdfDict srcDict = (SPdfDict)obj;
+            SPdfDict dstDict = new SPdfDict();
+            for (int i = 0; i < srcDict.Keys.Count; i++)
+            {
+                string k = srcDict.Keys[i];
+                dstDict.Set(k, CloneAndRemap(srcDoc, srcDict.Get(k), dstDoc, objMap, streamDedupMap, sha, ref dedupCount));
+            }
+            return dstDict;
+        }
+        if (obj is SPdfStream)
+        {
+            SPdfStream srcStm = (SPdfStream)obj;
+            SPdfStream dstStm = new SPdfStream();
+            dstStm.Dict = (SPdfDict)CloneAndRemap(srcDoc, srcStm.Dict, dstDoc, objMap, streamDedupMap, sha, ref dedupCount);
+            dstStm.Data = srcStm.Data;
+            return dstStm;
+        }
+        return SPdfNull.Instance;
+    }
+
+    private sealed class WbOutlineGroup
+    {
+        public string WorkbookName;
+        public int FirstPageObjNum;
+        public int ObjId;
+        public List<SheetOutlineItem> Sheets = new List<SheetOutlineItem>();
+    }
+
+    private sealed class SheetOutlineItem
+    {
+        public string SheetName;
+        public int FirstPageObjNum;
+        public int ObjId;
+    }
+
+    private static void BuildHierarchicalOutlines(SPdfDoc doc, SPdfDict outlinesDict, List<SheetPageEntry> entries, List<int> pageObjNums)
+    {
+        List<WbOutlineGroup> groups = new List<WbOutlineGroup>();
+        Dictionary<string, WbOutlineGroup> wbMap = new Dictionary<string, WbOutlineGroup>(StringComparer.OrdinalIgnoreCase);
+
+        int prevInputIdx = -1;
+        for (int i = 0; i < entries.Count; i++)
+        {
+            SheetPageEntry e = entries[i];
+            if (e.InputIndex == prevInputIdx) continue;
+            prevInputIdx = e.InputIndex;
+
+            WbOutlineGroup grp;
+            if (!wbMap.TryGetValue(e.WorkbookName, out grp))
+            {
+                grp = new WbOutlineGroup();
+                grp.WorkbookName = e.WorkbookName;
+                grp.FirstPageObjNum = pageObjNums[i];
+                grp.ObjId = doc.AllocateObjNum();
+                wbMap[e.WorkbookName] = grp;
+                groups.Add(grp);
+            }
+
+            SheetOutlineItem si = new SheetOutlineItem();
+            si.SheetName = e.SheetName;
+            si.FirstPageObjNum = pageObjNums[i];
+            si.ObjId = doc.AllocateObjNum();
+            grp.Sheets.Add(si);
+        }
+
+        if (groups.Count == 0)
+        {
+            outlinesDict.Set("Count", new SPdfInt(0));
+            return;
+        }
+
+        int totalVisible = 0;
+        for (int g = 0; g < groups.Count; g++)
+        {
+            WbOutlineGroup grp = groups[g];
+            SPdfDict wbDict = new SPdfDict();
+            wbDict.Set("Title", SPdfString.FromUtf16Be(grp.WorkbookName));
+            wbDict.Set("Parent", new SPdfRef(3, 0));
+            wbDict.Set("F", new SPdfInt(2)); // Bold
+            if (g > 0) wbDict.Set("Prev", new SPdfRef(groups[g - 1].ObjId, 0));
+            if (g + 1 < groups.Count) wbDict.Set("Next", new SPdfRef(groups[g + 1].ObjId, 0));
+
+            SPdfArray wbDest = new SPdfArray();
+            wbDest.Items.Add(new SPdfRef(grp.FirstPageObjNum, 0));
+            wbDest.Items.Add(new SPdfName("Fit"));
+            wbDict.Set("Dest", wbDest);
+
+            if (grp.Sheets.Count > 0)
+            {
+                wbDict.Set("First", new SPdfRef(grp.Sheets[0].ObjId, 0));
+                wbDict.Set("Last", new SPdfRef(grp.Sheets[grp.Sheets.Count - 1].ObjId, 0));
+                wbDict.Set("Count", new SPdfInt(grp.Sheets.Count));
+                totalVisible += 1 + grp.Sheets.Count;
+
+                for (int s = 0; s < grp.Sheets.Count; s++)
+                {
+                    SheetOutlineItem si = grp.Sheets[s];
+                    SPdfDict sDict = new SPdfDict();
+                    sDict.Set("Title", SPdfString.FromUtf16Be(si.SheetName));
+                    sDict.Set("Parent", new SPdfRef(grp.ObjId, 0));
+                    if (s > 0) sDict.Set("Prev", new SPdfRef(grp.Sheets[s - 1].ObjId, 0));
+                    if (s + 1 < grp.Sheets.Count) sDict.Set("Next", new SPdfRef(grp.Sheets[s + 1].ObjId, 0));
+
+                    SPdfArray sDest = new SPdfArray();
+                    sDest.Items.Add(new SPdfRef(si.FirstPageObjNum, 0));
+                    sDest.Items.Add(new SPdfName("Fit"));
+                    sDict.Set("Dest", sDest);
+                    doc.Objects[si.ObjId] = sDict;
+                }
+            }
+            else
+            {
+                totalVisible += 1;
+            }
+            doc.Objects[grp.ObjId] = wbDict;
+        }
+
+        outlinesDict.Set("First", new SPdfRef(groups[0].ObjId, 0));
+        outlinesDict.Set("Last", new SPdfRef(groups[groups.Count - 1].ObjId, 0));
+        outlinesDict.Set("Count", new SPdfInt(totalVisible));
+    }
+}
+"@
+
+Add-Type -TypeDefinition $excelSheetPdfCs -Language CSharp -ReferencedAssemblies @("System.Drawing", "System.IO.Compression")
+
+function Get-SheetEffectiveBounds {
+    param(
+        $Worksheet
+    )
+    $minR = [int]::MaxValue
+    $minC = [int]::MaxValue
+    $maxR = 0
+    $maxC = 0
+
+    $cells = $null
+    $fLastR = $null; $fLastC = $null; $fFirstR = $null; $fFirstC = $null
+    try {
+        $cells = $Worksheet.Cells
+        try { $fLastR = $cells.Find("*", [Type]::Missing, -4163, 2, 1, 2, $false, $false, $false) } catch { $fLastR = $null }
+        if ($null -ne $fLastR) {
+            if ($fLastR.Row -gt $maxR) { $maxR = [int]$fLastR.Row }
+            try { $fLastC = $cells.Find("*", [Type]::Missing, -4163, 2, 2, 2, $false, $false, $false) } catch { $fLastC = $null }
+            if ($null -ne $fLastC -and $fLastC.Column -gt $maxC) { $maxC = [int]$fLastC.Column }
+            try { $fFirstR = $cells.Find("*", [Type]::Missing, -4163, 2, 1, 1, $false, $false, $false) } catch { $fFirstR = $null }
+            if ($null -ne $fFirstR -and $fFirstR.Row -lt $minR) { $minR = [int]$fFirstR.Row }
+            try { $fFirstC = $cells.Find("*", [Type]::Missing, -4163, 2, 2, 1, $false, $false, $false) } catch { $fFirstC = $null }
+            if ($null -ne $fFirstC -and $fFirstC.Column -lt $minC) { $minC = [int]$fFirstC.Column }
+        }
+    } finally {
+        foreach ($o in @($fFirstC, $fFirstR, $fLastC, $fLastR, $cells)) {
+            if ($null -ne $o) { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($o) } catch {} }
+        }
+    }
+
+    $shapeCount = 0
+    $shapes = $null
+    try {
+        $shapes = $Worksheet.Shapes
+        if ($null -ne $shapes) {
+            $cnt = [int]$shapes.Count
+            for ($i = 1; $i -le $cnt; $i++) {
+                $shp = $null; $tl = $null; $br = $null
+                try {
+                    $shp = $shapes.Item($i)
+                    $vis = -1
+                    try { $vis = [int]$shp.Visible } catch { $vis = -1 }
+                    if ($vis -eq 0) { continue }
+                    $shapeCount++
+                    try {
+                        $tl = $shp.TopLeftCell
+                        if ($null -ne $tl) {
+                            if ($tl.Row -lt $minR) { $minR = [int]$tl.Row }
+                            if ($tl.Column -lt $minC) { $minC = [int]$tl.Column }
+                            if ($tl.Row -gt $maxR) { $maxR = [int]$tl.Row }
+                            if ($tl.Column -gt $maxC) { $maxC = [int]$tl.Column }
+                        }
+                    } catch {}
+                    try {
+                        $br = $shp.BottomRightCell
+                        if ($null -ne $br) {
+                            if ($br.Row -gt $maxR) { $maxR = [int]$br.Row }
+                            if ($br.Column -gt $maxC) { $maxC = [int]$br.Column }
+                        }
+                    } catch {}
+                } finally {
+                    foreach ($o in @($br, $tl, $shp)) {
+                        if ($null -ne $o) { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($o) } catch {} }
+                    }
+                }
+            }
+        }
+    } catch {} finally {
+        if ($null -ne $shapes) { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($shapes) } catch {} }
+    }
+
+    $chartCount = 0
+    $charts = $null
+    try {
+        $charts = $Worksheet.ChartObjects()
+        if ($null -ne $charts) {
+            $ccnt = [int]$charts.Count
+            for ($i = 1; $i -le $ccnt; $i++) {
+                $co = $null; $tl = $null; $br = $null
+                try {
+                    $co = $charts.Item($i)
+                    $chartCount++
+                    try {
+                        $tl = $co.TopLeftCell
+                        if ($null -ne $tl) {
+                            if ($tl.Row -lt $minR) { $minR = [int]$tl.Row }
+                            if ($tl.Column -lt $minC) { $minC = [int]$tl.Column }
+                            if ($tl.Row -gt $maxR) { $maxR = [int]$tl.Row }
+                            if ($tl.Column -gt $maxC) { $maxC = [int]$tl.Column }
+                        }
+                    } catch {}
+                    try {
+                        $br = $co.BottomRightCell
+                        if ($null -ne $br) {
+                            if ($br.Row -gt $maxR) { $maxR = [int]$br.Row }
+                            if ($br.Column -gt $maxC) { $maxC = [int]$br.Column }
+                        }
+                    } catch {}
+                } finally {
+                    foreach ($o in @($br, $tl, $co)) {
+                        if ($null -ne $o) { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($o) } catch {} }
+                    }
+                }
+            }
+        }
+    } catch {} finally {
+        if ($null -ne $charts) { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($charts) } catch {} }
+    }
+
+    $hasVisual = ($shapeCount -gt 0 -or $chartCount -gt 0)
+    $hasContent = ($maxR -gt 0 -and $maxC -gt 0)
+    if ($hasContent) {
+        if ($minR -eq [int]::MaxValue) { $minR = 1 }
+        if ($minC -eq [int]::MaxValue) { $minC = 1 }
+        if ($minR -le 3) { $minR = 1 } else { $minR = [Math]::Max(1, $minR - 1) }
+        if ($minC -le 3) { $minC = 1 } else { $minC = [Math]::Max(1, $minC - 1) }
+        $maxR = $maxR + 1
+        $maxC = $maxC + 1
+    }
+    return [PSCustomObject]@{
+        HasContent = $hasContent
+        HasVisual  = $hasVisual
+        ShapeCount = $shapeCount
+        ChartCount = $chartCount
+        MinRow     = $minR
+        MinCol     = $minC
+        MaxRow     = $maxR
+        MaxCol     = $maxC
+    }
+}
+
+function Invoke-ExcelSheetPdfExport {
+    param(
+        [array]$Files,
+        [string]$SrcDir,
+        [string]$OutDir,
+        [ExcelSheetPdfOptions]$SheetPdfOpt,
+        [string]$LogOutPath,
+        [System.Windows.Forms.Label]$StatusLabel = $null
+    )
+
+    if ($null -eq $SheetPdfOpt) { $SheetPdfOpt = New-Object ExcelSheetPdfOptions }
+    $utf8BomLocal = New-Object System.Text.UTF8Encoding($true)
+    $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("excel_sheetpdf_" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+
+    $inputs = New-Object "System.Collections.Generic.List[ExcelSheetPdfInput]"
+    $excel = $null
+    $wbs = $null
+    $pdfSeq = 0
+
+    try {
+        if ($StatusLabel) {
+            $StatusLabel.Text = "有効シート全体PDF: Excelを起動しています..."
+            [System.Windows.Forms.Application]::DoEvents()
+        }
+        $excelPid = 0
+        $excel = New-Object -ComObject Excel.Application
+        try { $excelPid = [ExcelSheetPdfMerger]::GetProcessIdForHwnd([long]$excel.Hwnd) } catch { $excelPid = 0 }
+        $excel.Visible = $false
+        $excel.DisplayAlerts = $false
+        try { $excel.ScreenUpdating = $false } catch {}
+        try { $excel.EnableEvents = $false } catch {}
+        $wbs = $excel.Workbooks
+
+        $srcNorm = $SrcDir.TrimEnd('\', '/')
+        $fileIdx = 0
+        foreach ($f in $Files) {
+            $fileIdx++
+            $wbName = $f.Name
+            if ($f.FullName.StartsWith($srcNorm, [System.StringComparison]::OrdinalIgnoreCase) -and $f.FullName.Length -gt $srcNorm.Length + 1) {
+                $rel = $f.FullName.Substring($srcNorm.Length).TrimStart('\', '/')
+                if ($rel.IndexOf('\') -ge 0) { $wbName = $rel }
+            }
+
+            if ($StatusLabel) {
+                $StatusLabel.Text = "有効シート全体PDF ($fileIdx/$($Files.Count)): $wbName"
+                [System.Windows.Forms.Application]::DoEvents()
+            }
+
+            $wb = $null
+            $sheets = $null
+            try {
+                $wb = $wbs.Open($f.FullName, 0, $true)
+                $sheets = $wb.Sheets
+                $sCount = [int]$sheets.Count
+                for ($si = 1; $si -le $sCount; $si++) {
+                    $ws = $null
+                    try {
+                        $ws = $sheets.Item($si)
+                        $sheetName = [string]$ws.Name
+                        $vis = -1
+                        try { $vis = [int]$ws.Visible } catch { $vis = -1 }
+
+                        if ($vis -ne -1 -and (-not $SheetPdfOpt.IncludeHiddenSheets)) {
+                            $skipInp = New-Object ExcelSheetPdfInput
+                            $skipInp.WorkbookName = $wbName
+                            $skipInp.SheetName = $sheetName
+                            $skipInp.Status = "スキップ（非表示シート）"
+                            $inputs.Add($skipInp)
+                            continue
+                        }
+
+                        $isChartSheet = $false
+                        try {
+                            $wsType = [int]$ws.Type
+                            if ($wsType -eq -4109 -or $wsType -eq 3 -or $wsType -eq 4) { $isChartSheet = $true }
+                        } catch { $isChartSheet = $false }
+
+                        $note = ""
+                        if (-not $isChartSheet) {
+                            $bounds = Get-SheetEffectiveBounds -Worksheet $ws
+                            if (-not $bounds.HasContent) {
+                                $skipInp = New-Object ExcelSheetPdfInput
+                                $skipInp.WorkbookName = $wbName
+                                $skipInp.SheetName = $sheetName
+                                $skipInp.Status = "スキップ（空シート）"
+                                $inputs.Add($skipInp)
+                                continue
+                            }
+                            if ($SheetPdfOpt.OnlyVisualSheets -and (-not $bounds.HasVisual)) {
+                                $skipInp = New-Object ExcelSheetPdfInput
+                                $skipInp.WorkbookName = $wbName
+                                $skipInp.SheetName = $sheetName
+                                $skipInp.Status = "スキップ（図形・画像・グラフなし）"
+                                $inputs.Add($skipInp)
+                                continue
+                            }
+
+                            $ps = $null; $wsCells = $null; $c1 = $null; $c2 = $null; $pr = $null
+                            try {
+                                $ps = $ws.PageSetup
+                                $wsCells = $ws.Cells
+                                $c1 = $wsCells.Item($bounds.MinRow, $bounds.MinCol)
+                                $c2 = $wsCells.Item($bounds.MaxRow, $bounds.MaxCol)
+                                $pr = $ws.Range($c1, $c2)
+                                $addr = $pr.Address($true, $true)
+                                $ps.PrintArea = $addr
+                                $effW = [double]$pr.Width
+                                $effH = [double]$pr.Height
+                                if ($SheetPdfOpt.FitToOnePageWide) {
+                                    if ($effW -gt 1600.0) {
+                                        $pagesWide = [Math]::Max(2, [int][Math]::Ceiling($effW / 1100.0))
+                                        try { $ps.Orientation = 2 } catch {}
+                                        $ps.Zoom = $false
+                                        $ps.FitToPagesWide = $pagesWide
+                                        $ps.FitToPagesTall = $false
+                                        $note = "横幅分割(" + $pagesWide + "列)"
+                                    } else {
+                                        if ($effW -gt 750.0 -and $effW -gt $effH) {
+                                            try { $ps.Orientation = 2 } catch {}
+                                        }
+                                        $ps.Zoom = $false
+                                        $ps.FitToPagesWide = 1
+                                        $ps.FitToPagesTall = $false
+                                    }
+                                }
+                            } catch {
+                            } finally {
+                                foreach ($o in @($pr, $c2, $c1, $wsCells, $ps)) {
+                                    if ($null -ne $o) { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($o) } catch {} }
+                                }
+                            }
+                        }
+
+                        if ($vis -ne -1) {
+                            try { $ws.Visible = -1 } catch {}
+                        }
+                        $pdfSeq++
+                        $tmpPdf = Join-Path $tempDir ("sheet_" + $pdfSeq.ToString("D5") + ".pdf")
+                        $ws.ExportAsFixedFormat(0, $tmpPdf, 0, $true, $false)
+
+                        $okInp = New-Object ExcelSheetPdfInput
+                        $okInp.WorkbookName = $wbName
+                        $okInp.SheetName = $sheetName
+                        $okInp.TempPdfPath = $tmpPdf
+                        $okInp.RawBytes = if (Test-Path -LiteralPath $tmpPdf) { (Get-Item -LiteralPath $tmpPdf).Length } else { 0 }
+                        $okInp.Status = "OK"
+                        $okInp.Note = $note
+                        $inputs.Add($okInp)
+                    } catch {
+                        $errInp = New-Object ExcelSheetPdfInput
+                        $errInp.WorkbookName = $wbName
+                        $errInp.SheetName = if ($sheetName) { $sheetName } else { "Sheet#$si" }
+                        $errInp.Status = "エラー: " + $_.Exception.Message
+                        $inputs.Add($errInp)
+                    } finally {
+                        if ($null -ne $ws) { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($ws) } catch {} }
+                    }
+                }
+            } catch {
+                $errInp = New-Object ExcelSheetPdfInput
+                $errInp.WorkbookName = $wbName
+                $errInp.SheetName = "(ブック読込)"
+                $errInp.Status = "エラー: " + $_.Exception.Message
+                $inputs.Add($errInp)
+            } finally {
+                if ($null -ne $sheets) { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($sheets) } catch {} }
+                if ($null -ne $wb) {
+                    try { $wb.Close($false) } catch {}
+                    try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($wb) } catch {}
+                }
+            }
+        }
+    } finally {
+        if ($null -ne $wbs) { try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($wbs) } catch {}; $wbs = $null }
+        if ($null -ne $excel) {
+            try { $excel.Quit() } catch {}
+            try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($excel) } catch {}
+            $excel = $null
+        }
+        [GC]::Collect()
+        [GC]::WaitForPendingFinalizers()
+        [GC]::Collect()
+        [GC]::WaitForPendingFinalizers()
+        if ($excelPid -gt 0) {
+            $waited = 0
+            while ($waited -lt 1000) {
+                if ($null -eq (Get-Process -Id $excelPid -ErrorAction SilentlyContinue)) { break }
+                Start-Sleep -Milliseconds 100
+                $waited += 100
+            }
+            if ($null -ne (Get-Process -Id $excelPid -ErrorAction SilentlyContinue)) {
+                try { Stop-Process -Id $excelPid -Force -ErrorAction SilentlyContinue } catch {}
+            }
+        }
+    }
+
+    try {
+        if ($StatusLabel) {
+            $StatusLabel.Text = "有効シート全体PDF: 結合・軽量化・しおり作成中..."
+            [System.Windows.Forms.Application]::DoEvents()
+        }
+        $res = [ExcelSheetPdfMerger]::MergeAndSplit($OutDir, "sheets_all", $inputs, $SheetPdfOpt)
+        if ($LogOutPath) {
+            $rawKB = [Math]::Round($res.TotalRawBytes / 1024.0, 1)
+            $outKB = [Math]::Round($res.TotalOutputBytes / 1024.0, 1)
+            $pdfNames = ($res.WrittenPdfPaths | ForEach-Object { Split-Path -Leaf $_ }) -join ", "
+            $line = "有効シート全体PDF: 出力シート $($res.ExportedSheetCount) 件 / スキップ $($res.SkippedSheetCount) 件 / 総ページ $($res.TotalPages) 頁 (空白除外 $($res.DroppedBlankPageCount) 頁) / 容量 " + $rawKB + "KB -> " + $outKB + "KB (画像最適化 $($res.OptimizedImageCount) 件, 重複削減 $($res.DedupedStreamCount) 件) / PDF $($res.WrittenPdfPaths.Count) ファイル" + $(if ($pdfNames) { " ($pdfNames)" } else { "" })
+            [System.IO.File]::AppendAllText($LogOutPath, $line + "`r`n", $utf8BomLocal)
+        }
+        return $res
+    } finally {
+        try { if (Test-Path -LiteralPath $tempDir) { Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue } } catch {}
+    }
+}
+
+
 # ===== 画像の上に重なった図形の合成（ハイブリッド: Excel COM CopyPicture → 失敗時 C# 合成） =====
 function Get-OverlayCoverRange {
     param($Worksheet, [double]$L, [double]$T, [double]$R, [double]$B)
@@ -3769,7 +5984,9 @@ function Invoke-ExcelImageOverlayCapture {
     $script:OverlayComError = $null
     if (-not $forceCs) {
         try {
+            $overlayExcelPid = 0
             $excelApp = New-Object -ComObject Excel.Application -ErrorAction Stop
+            try { $overlayExcelPid = [ExcelSheetPdfMerger]::GetProcessIdForHwnd([long]$excelApp.Hwnd) } catch { $overlayExcelPid = 0 }
             $excelStarted = $true
             $excelApp.Visible = $false
             $excelApp.DisplayAlerts = $false
@@ -3828,6 +6045,19 @@ function Invoke-ExcelImageOverlayCapture {
         }
         [GC]::Collect()
         [GC]::WaitForPendingFinalizers()
+        [GC]::Collect()
+        [GC]::WaitForPendingFinalizers()
+        if ($overlayExcelPid -gt 0) {
+            $waitedOv = 0
+            while ($waitedOv -lt 1000) {
+                if ($null -eq (Get-Process -Id $overlayExcelPid -ErrorAction SilentlyContinue)) { break }
+                Start-Sleep -Milliseconds 100
+                $waitedOv += 100
+            }
+            if ($null -ne (Get-Process -Id $overlayExcelPid -ErrorAction SilentlyContinue)) {
+                try { Stop-Process -Id $overlayExcelPid -Force -ErrorAction SilentlyContinue } catch {}
+            }
+        }
         try { [System.Windows.Forms.Clipboard]::Clear() } catch { }
     }
     $csCount = [int]$Exporter.FinishOverlaysWithCSharp()
@@ -3877,7 +6107,15 @@ function Save-Config {
         [string]$ImgPdfJpegQuality,
         [string]$ImgPdfMaxWidthPx,
         [string]$ImgPdfMaxPages,
-        [string]$ImgPdfMaxSizeMB
+        [string]$ImgPdfMaxSizeMB,
+        [string]$PdfMode = "Sheet",
+        [bool]$SheetPdfOnlyVisual = $true,
+        [bool]$SheetPdfFitWidth = $true,
+        [bool]$SheetPdfIncludeHidden = $false,
+        [string]$SheetPdfJpegQuality = "80",
+        [string]$SheetPdfMaxImageWidthPx = "1600",
+        [string]$SheetPdfMaxPages = "100",
+        [string]$SheetPdfMaxSizeMB = "50"
     )
     $obj = [PSCustomObject]@{
         SrcDir           = $SrcDir
@@ -3895,8 +6133,16 @@ function Save-Config {
         ImgPdfRows       = $ImgPdfRows
         ImgPdfJpegQuality = $ImgPdfJpegQuality
         ImgPdfMaxWidthPx = $ImgPdfMaxWidthPx
-        ImgPdfMaxPages   = $ImgPdfMaxPages
-        ImgPdfMaxSizeMB  = $ImgPdfMaxSizeMB
+        ImgPdfMaxPages           = $ImgPdfMaxPages
+        ImgPdfMaxSizeMB          = $ImgPdfMaxSizeMB
+        PdfMode                  = $PdfMode
+        SheetPdfOnlyVisual       = $SheetPdfOnlyVisual
+        SheetPdfFitWidth         = $SheetPdfFitWidth
+        SheetPdfIncludeHidden    = $SheetPdfIncludeHidden
+        SheetPdfJpegQuality      = $SheetPdfJpegQuality
+        SheetPdfMaxImageWidthPx  = $SheetPdfMaxImageWidthPx
+        SheetPdfMaxPages         = $SheetPdfMaxPages
+        SheetPdfMaxSizeMB        = $SheetPdfMaxSizeMB
     }
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     $json = $obj | ConvertTo-Json -Depth 2
@@ -4994,7 +7240,9 @@ function Invoke-ExcelToCsv {
         [bool]$IncludeXlsm,
         [System.Windows.Forms.Label]$StatusLabel,
         [bool]$ExportImagesToPdf = $false,
-        $ImgPdfOptions = $null
+        $ImgPdfOptions = $null,
+        [string]$PdfMode = "Sheet",
+        $SheetPdfOptions = $null
     )
 
     if ($TargetCount -le 0) {
@@ -5618,7 +7866,7 @@ function Invoke-ExcelToCsv {
 
     # ===== 埋め込み画像 PDF 出力: 画像参照先に IMG-xxxx を付け、画像を収集する =====
     $script:ImgPdfExporter = $null
-    if ($ExportImagesToPdf) {
+    if ($ExportImagesToPdf -and $PdfMode -eq "Image") {
         try {
             $script:ImgPdfExporter = New-Object ExcelImagePdfExporter
             if ($null -eq $ImgPdfOptions) { $ImgPdfOptions = New-Object ExcelImgPdfOptions }
@@ -5737,7 +7985,22 @@ function Invoke-ExcelToCsv {
     [System.IO.File]::AppendAllText($logOutPath, "`r`n=== 処理完了 ($endStamp) ===`r`n高速読込成功: $fastOkCount 件 / 高速読込不可(COM切替): $fallbackCount 件 / COMエラー: $comErrCount 件`r`n", $utf8NoBom)
 
     $script:ImgPdfSummary = ""
-    if ($ExportImagesToPdf -and $null -ne $script:ImgPdfExporter) {
+    if ($ExportImagesToPdf -and $PdfMode -eq "Sheet") {
+        try {
+            if ($null -eq $SheetPdfOptions) { $SheetPdfOptions = New-Object ExcelSheetPdfOptions }
+            $sheetRes = Invoke-ExcelSheetPdfExport -Files $files -SrcDir $SrcDir -OutDir $OutDir -SheetPdfOpt $SheetPdfOptions -LogOutPath $logOutPath -StatusLabel $StatusLabel
+            $rawKB = [Math]::Round($sheetRes.TotalRawBytes / 1024.0, 1)
+            $outKB = [Math]::Round($sheetRes.TotalOutputBytes / 1024.0, 1)
+            $pdfNames = ($sheetRes.WrittenPdfPaths | ForEach-Object { Split-Path -Leaf $_ }) -join ", "
+            $script:ImgPdfSummary = "`n有効シート全体PDF: シート " + $sheetRes.ExportedSheetCount + " 件 (スキップ " + $sheetRes.SkippedSheetCount + " 件) / " + $sheetRes.TotalPages + " 頁 / 容量 " + $rawKB + "KB -> " + $outKB + "KB / PDF " + $sheetRes.WrittenPdfPaths.Count + " ファイル" + $(if ($pdfNames) { " (" + $pdfNames + ")" } else { "" })
+            if ($sheetRes.IndexCsvPath) { $script:ImgPdfSummary += "`nPDFシート一覧: " + (Split-Path -Leaf $sheetRes.IndexCsvPath) }
+        } catch {
+            $ts = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+            $utf8Log = New-Object System.Text.UTF8Encoding($true)
+            [System.IO.File]::AppendAllText($logOutPath, "[$ts] [ERROR:シートPDF] PDF の作成に失敗しました: $($_.Exception.Message)`r`n", $utf8Log)
+            $script:ImgPdfSummary = "`n有効シート全体PDF: 作成に失敗しました (" + $_.Exception.Message + ")"
+        }
+    } elseif ($ExportImagesToPdf -and $PdfMode -eq "Image" -and $null -ne $script:ImgPdfExporter) {
         try {
             $imgLog = $script:ImgPdfExporter.LogText
             if ($imgLog) { [System.IO.File]::AppendAllText($logOutPath, $imgLog, $utf8NoBom) }
@@ -5785,7 +8048,7 @@ function Get-ImgPdfCfg {
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "Excel設計書 CSV化・分割ツール v10 (詳細・高速版)"
-$form.Size = New-Object System.Drawing.Size(580, 485)
+$form.Size = New-Object System.Drawing.Size(580, 595)
 $form.StartPosition = "CenterScreen"
 $form.FormBorderStyle = "FixedDialog"
 $form.MaximizeBox = $false
@@ -5886,29 +8149,109 @@ $chkIncludeXlsm.Size = New-Object System.Drawing.Size(320, 22)
 $chkIncludeXlsm.Checked = if ($null -ne $cfg -and $null -ne $cfg.IncludeXlsm) { [bool]$cfg.IncludeXlsm } else { $false }
 $form.Controls.Add($chkIncludeXlsm)
 
-# --- 埋め込み画像 PDF 出力（NotebookLM向け） ---
+# --- PDF 出力（NotebookLM向け・しおり付き・自動分割） ---
 $grpImgPdf = New-Object System.Windows.Forms.GroupBox
-$grpImgPdf.Text = "埋め込み画像 PDF 出力（NotebookLM向け）"
+$grpImgPdf.Text = "PDF 出力（NotebookLM向け・しおり付き・自動分割）"
 $grpImgPdf.Location = New-Object System.Drawing.Point(15, 218)
-$grpImgPdf.Size = New-Object System.Drawing.Size(545, 112)
+$grpImgPdf.Size = New-Object System.Drawing.Size(545, 222)
 $form.Controls.Add($grpImgPdf)
 
 $chkImgPdf = New-Object System.Windows.Forms.CheckBox
-$chkImgPdf.Text = "埋め込み画像をPDFにまとめる（しおり付き・ID紐づけ）"
+$chkImgPdf.Text = "しおり付きPDFを出力する"
 $chkImgPdf.Location = New-Object System.Drawing.Point(12, 20)
-$chkImgPdf.Size = New-Object System.Drawing.Size(400, 22)
+$chkImgPdf.Size = New-Object System.Drawing.Size(185, 22)
 $chkImgPdf.Checked = [bool](Get-ImgPdfCfg -Name "ExportImagesToPdf" -Default $true)
 $grpImgPdf.Controls.Add($chkImgPdf)
 
+$cmbPdfMode = New-Object System.Windows.Forms.ComboBox
+$cmbPdfMode.DropDownStyle = "DropDownList"
+$cmbPdfMode.Location = New-Object System.Drawing.Point(202, 19)
+$cmbPdfMode.Size = New-Object System.Drawing.Size(332, 22)
+[void]$cmbPdfMode.Items.Add("有効シート全体PDF（既定・しおり＋自動分割）")
+[void]$cmbPdfMode.Items.Add("切り抜き画像のみPDF（従来・IMG-XXXX）")
+$savedPdfMode = [string](Get-ImgPdfCfg -Name "PdfMode" -Default "Sheet")
+$cmbPdfMode.SelectedIndex = if ($savedPdfMode -eq "Image") { 1 } else { 0 }
+$grpImgPdf.Controls.Add($cmbPdfMode)
+
+$chkSheetPdfOnlyVisual = New-Object System.Windows.Forms.CheckBox
+$chkSheetPdfOnlyVisual.Text = "図形・画像・グラフがあるシートのみPDF出力"
+$chkSheetPdfOnlyVisual.Location = New-Object System.Drawing.Point(12, 48)
+$chkSheetPdfOnlyVisual.Size = New-Object System.Drawing.Size(282, 22)
+$chkSheetPdfOnlyVisual.Checked = [bool](Get-ImgPdfCfg -Name "SheetPdfOnlyVisual" -Default $true)
+$grpImgPdf.Controls.Add($chkSheetPdfOnlyVisual)
+
+$chkSheetPdfFitWidth = New-Object System.Windows.Forms.CheckBox
+$chkSheetPdfFitWidth.Text = "横幅1ページに収める（広大時は自動分割）"
+$chkSheetPdfFitWidth.Location = New-Object System.Drawing.Point(296, 48)
+$chkSheetPdfFitWidth.Size = New-Object System.Drawing.Size(244, 22)
+$chkSheetPdfFitWidth.Checked = [bool](Get-ImgPdfCfg -Name "SheetPdfFitWidth" -Default $true)
+$grpImgPdf.Controls.Add($chkSheetPdfFitWidth)
+
+$chkSheetPdfIncludeHidden = New-Object System.Windows.Forms.CheckBox
+$chkSheetPdfIncludeHidden.Text = "非表示シートも含める"
+$chkSheetPdfIncludeHidden.Location = New-Object System.Drawing.Point(12, 74)
+$chkSheetPdfIncludeHidden.Size = New-Object System.Drawing.Size(155, 22)
+$chkSheetPdfIncludeHidden.Checked = [bool](Get-ImgPdfCfg -Name "SheetPdfIncludeHidden" -Default $false)
+$grpImgPdf.Controls.Add($chkSheetPdfIncludeHidden)
+
+$lblSheetPdfQ = New-Object System.Windows.Forms.Label
+$lblSheetPdfQ.Text = "画像JPEG品質:"
+$lblSheetPdfQ.Location = New-Object System.Drawing.Point(172, 77)
+$lblSheetPdfQ.Size = New-Object System.Drawing.Size(90, 20)
+$grpImgPdf.Controls.Add($lblSheetPdfQ)
+
+$txtSheetPdfQ = New-Object System.Windows.Forms.TextBox
+$txtSheetPdfQ.Location = New-Object System.Drawing.Point(264, 74)
+$txtSheetPdfQ.Size = New-Object System.Drawing.Size(40, 22)
+$txtSheetPdfQ.Text = [string](Get-ImgPdfCfg -Name "SheetPdfJpegQuality" -Default "80")
+$grpImgPdf.Controls.Add($txtSheetPdfQ)
+
+$lblSheetPdfMaxW = New-Object System.Windows.Forms.Label
+$lblSheetPdfMaxW.Text = "最大画像幅px (0=原寸):"
+$lblSheetPdfMaxW.Location = New-Object System.Drawing.Point(312, 77)
+$lblSheetPdfMaxW.Size = New-Object System.Drawing.Size(145, 20)
+$grpImgPdf.Controls.Add($lblSheetPdfMaxW)
+
+$txtSheetPdfMaxW = New-Object System.Windows.Forms.TextBox
+$txtSheetPdfMaxW.Location = New-Object System.Drawing.Point(458, 74)
+$txtSheetPdfMaxW.Size = New-Object System.Drawing.Size(55, 22)
+$txtSheetPdfMaxW.Text = [string](Get-ImgPdfCfg -Name "SheetPdfMaxImageWidthPx" -Default "1600")
+$grpImgPdf.Controls.Add($txtSheetPdfMaxW)
+
+$lblSheetPdfMaxPages = New-Object System.Windows.Forms.Label
+$lblSheetPdfMaxPages.Text = "最大ページ (0=無制限):"
+$lblSheetPdfMaxPages.Location = New-Object System.Drawing.Point(12, 105)
+$lblSheetPdfMaxPages.Size = New-Object System.Drawing.Size(135, 20)
+$grpImgPdf.Controls.Add($lblSheetPdfMaxPages)
+
+$txtSheetPdfMaxPages = New-Object System.Windows.Forms.TextBox
+$txtSheetPdfMaxPages.Location = New-Object System.Drawing.Point(148, 102)
+$txtSheetPdfMaxPages.Size = New-Object System.Drawing.Size(50, 22)
+$txtSheetPdfMaxPages.Text = [string](Get-ImgPdfCfg -Name "SheetPdfMaxPages" -Default "100")
+$grpImgPdf.Controls.Add($txtSheetPdfMaxPages)
+
+$lblSheetPdfMaxMB = New-Object System.Windows.Forms.Label
+$lblSheetPdfMaxMB.Text = "最大MB (0=無制限):"
+$lblSheetPdfMaxMB.Location = New-Object System.Drawing.Point(212, 105)
+$lblSheetPdfMaxMB.Size = New-Object System.Drawing.Size(118, 20)
+$grpImgPdf.Controls.Add($lblSheetPdfMaxMB)
+
+$txtSheetPdfMaxMB = New-Object System.Windows.Forms.TextBox
+$txtSheetPdfMaxMB.Location = New-Object System.Drawing.Point(332, 102)
+$txtSheetPdfMaxMB.Size = New-Object System.Drawing.Size(50, 22)
+$txtSheetPdfMaxMB.Text = [string](Get-ImgPdfCfg -Name "SheetPdfMaxSizeMB" -Default "50")
+$grpImgPdf.Controls.Add($txtSheetPdfMaxMB)
+
+# --- 従来モード（切り抜き画像のみPDF）用オプション ---
 $lblImgPaper = New-Object System.Windows.Forms.Label
 $lblImgPaper.Text = "用紙:"
-$lblImgPaper.Location = New-Object System.Drawing.Point(12, 50)
+$lblImgPaper.Location = New-Object System.Drawing.Point(12, 138)
 $lblImgPaper.Size = New-Object System.Drawing.Size(40, 20)
 $grpImgPdf.Controls.Add($lblImgPaper)
 
 $cmbImgPaper = New-Object System.Windows.Forms.ComboBox
 $cmbImgPaper.DropDownStyle = "DropDownList"
-$cmbImgPaper.Location = New-Object System.Drawing.Point(52, 47)
+$cmbImgPaper.Location = New-Object System.Drawing.Point(52, 135)
 $cmbImgPaper.Size = New-Object System.Drawing.Size(60, 22)
 foreach ($pp in @("A4", "A3", "A2", "A1", "A0")) { [void]$cmbImgPaper.Items.Add($pp) }
 $imgPaperSaved = [string](Get-ImgPdfCfg -Name "ImgPdfPaper" -Default "A2")
@@ -5917,13 +8260,13 @@ $grpImgPdf.Controls.Add($cmbImgPaper)
 
 $lblImgOrient = New-Object System.Windows.Forms.Label
 $lblImgOrient.Text = "向き:"
-$lblImgOrient.Location = New-Object System.Drawing.Point(122, 50)
+$lblImgOrient.Location = New-Object System.Drawing.Point(122, 138)
 $lblImgOrient.Size = New-Object System.Drawing.Size(40, 20)
 $grpImgPdf.Controls.Add($lblImgOrient)
 
 $cmbImgOrient = New-Object System.Windows.Forms.ComboBox
 $cmbImgOrient.DropDownStyle = "DropDownList"
-$cmbImgOrient.Location = New-Object System.Drawing.Point(162, 47)
+$cmbImgOrient.Location = New-Object System.Drawing.Point(162, 135)
 $cmbImgOrient.Size = New-Object System.Drawing.Size(60, 22)
 [void]$cmbImgOrient.Items.Add("横")
 [void]$cmbImgOrient.Items.Add("縦")
@@ -5933,86 +8276,108 @@ $grpImgPdf.Controls.Add($cmbImgOrient)
 
 $lblImgCols = New-Object System.Windows.Forms.Label
 $lblImgCols.Text = "列:"
-$lblImgCols.Location = New-Object System.Drawing.Point(232, 50)
+$lblImgCols.Location = New-Object System.Drawing.Point(232, 138)
 $lblImgCols.Size = New-Object System.Drawing.Size(28, 20)
 $grpImgPdf.Controls.Add($lblImgCols)
 
 $txtImgCols = New-Object System.Windows.Forms.TextBox
-$txtImgCols.Location = New-Object System.Drawing.Point(260, 47)
+$txtImgCols.Location = New-Object System.Drawing.Point(260, 135)
 $txtImgCols.Size = New-Object System.Drawing.Size(40, 22)
 $txtImgCols.Text = [string](Get-ImgPdfCfg -Name "ImgPdfCols" -Default "2")
 $grpImgPdf.Controls.Add($txtImgCols)
 
 $lblImgRows = New-Object System.Windows.Forms.Label
 $lblImgRows.Text = "行:"
-$lblImgRows.Location = New-Object System.Drawing.Point(310, 50)
+$lblImgRows.Location = New-Object System.Drawing.Point(310, 138)
 $lblImgRows.Size = New-Object System.Drawing.Size(28, 20)
 $grpImgPdf.Controls.Add($lblImgRows)
 
 $txtImgRows = New-Object System.Windows.Forms.TextBox
-$txtImgRows.Location = New-Object System.Drawing.Point(338, 47)
+$txtImgRows.Location = New-Object System.Drawing.Point(338, 135)
 $txtImgRows.Size = New-Object System.Drawing.Size(40, 22)
 $txtImgRows.Text = [string](Get-ImgPdfCfg -Name "ImgPdfRows" -Default "2")
 $grpImgPdf.Controls.Add($txtImgRows)
 
 $lblImgQ = New-Object System.Windows.Forms.Label
 $lblImgQ.Text = "JPEG品質:"
-$lblImgQ.Location = New-Object System.Drawing.Point(388, 50)
+$lblImgQ.Location = New-Object System.Drawing.Point(388, 138)
 $lblImgQ.Size = New-Object System.Drawing.Size(70, 20)
 $grpImgPdf.Controls.Add($lblImgQ)
 
 $txtImgQ = New-Object System.Windows.Forms.TextBox
-$txtImgQ.Location = New-Object System.Drawing.Point(458, 47)
+$txtImgQ.Location = New-Object System.Drawing.Point(458, 135)
 $txtImgQ.Size = New-Object System.Drawing.Size(45, 22)
 $txtImgQ.Text = [string](Get-ImgPdfCfg -Name "ImgPdfJpegQuality" -Default "80")
 $grpImgPdf.Controls.Add($txtImgQ)
 
 $lblImgMaxW = New-Object System.Windows.Forms.Label
 $lblImgMaxW.Text = "最大幅px (0=元のまま):"
-$lblImgMaxW.Location = New-Object System.Drawing.Point(12, 80)
+$lblImgMaxW.Location = New-Object System.Drawing.Point(12, 168)
 $lblImgMaxW.Size = New-Object System.Drawing.Size(135, 20)
 $grpImgPdf.Controls.Add($lblImgMaxW)
 
 $txtImgMaxW = New-Object System.Windows.Forms.TextBox
-$txtImgMaxW.Location = New-Object System.Drawing.Point(148, 77)
+$txtImgMaxW.Location = New-Object System.Drawing.Point(148, 165)
 $txtImgMaxW.Size = New-Object System.Drawing.Size(55, 22)
 $txtImgMaxW.Text = [string](Get-ImgPdfCfg -Name "ImgPdfMaxWidthPx" -Default "0")
 $grpImgPdf.Controls.Add($txtImgMaxW)
 
 $lblImgMaxPages = New-Object System.Windows.Forms.Label
 $lblImgMaxPages.Text = "最大ページ (0=無制限):"
-$lblImgMaxPages.Location = New-Object System.Drawing.Point(212, 80)
+$lblImgMaxPages.Location = New-Object System.Drawing.Point(212, 168)
 $lblImgMaxPages.Size = New-Object System.Drawing.Size(130, 20)
 $grpImgPdf.Controls.Add($lblImgMaxPages)
 
 $txtImgMaxPages = New-Object System.Windows.Forms.TextBox
-$txtImgMaxPages.Location = New-Object System.Drawing.Point(342, 77)
+$txtImgMaxPages.Location = New-Object System.Drawing.Point(342, 165)
 $txtImgMaxPages.Size = New-Object System.Drawing.Size(50, 22)
 $txtImgMaxPages.Text = [string](Get-ImgPdfCfg -Name "ImgPdfMaxPages" -Default "50")
 $grpImgPdf.Controls.Add($txtImgMaxPages)
 
 $lblImgMaxMB = New-Object System.Windows.Forms.Label
 $lblImgMaxMB.Text = "最大MB (0=無制限):"
-$lblImgMaxMB.Location = New-Object System.Drawing.Point(400, 80)
-$lblImgMaxMB.Size = New-Object System.Drawing.Size(110, 20)
+$lblImgMaxMB.Location = New-Object System.Drawing.Point(394, 168)
+$lblImgMaxMB.Size = New-Object System.Drawing.Size(106, 20)
 $grpImgPdf.Controls.Add($lblImgMaxMB)
 
 $txtImgMaxMB = New-Object System.Windows.Forms.TextBox
-$txtImgMaxMB.Location = New-Object System.Drawing.Point(505, 77)
-$txtImgMaxMB.Size = New-Object System.Drawing.Size(35, 22)
+$txtImgMaxMB.Location = New-Object System.Drawing.Point(502, 165)
+$txtImgMaxMB.Size = New-Object System.Drawing.Size(38, 22)
 $txtImgMaxMB.Text = [string](Get-ImgPdfCfg -Name "ImgPdfMaxSizeMB" -Default "150")
 $grpImgPdf.Controls.Add($txtImgMaxMB)
+
+$lblPdfModeHint = New-Object System.Windows.Forms.Label
+$lblPdfModeHint.Text = "※ 既定は有効シート全体をベクター保持＋画像軽量化してPDF出力・自動分割します"
+$lblPdfModeHint.ForeColor = [System.Drawing.Color]::DimGray
+$lblPdfModeHint.Location = New-Object System.Drawing.Point(12, 195)
+$lblPdfModeHint.Size = New-Object System.Drawing.Size(522, 18)
+$grpImgPdf.Controls.Add($lblPdfModeHint)
+
+$updatePdfUiState = {
+    $on = $chkImgPdf.Checked
+    $isSheet = ($cmbPdfMode.SelectedIndex -eq 0)
+    $cmbPdfMode.Enabled = $on
+    foreach ($c in @($chkSheetPdfOnlyVisual, $chkSheetPdfFitWidth, $chkSheetPdfIncludeHidden, $lblSheetPdfQ, $txtSheetPdfQ, $lblSheetPdfMaxW, $txtSheetPdfMaxW, $lblSheetPdfMaxPages, $txtSheetPdfMaxPages, $lblSheetPdfMaxMB, $txtSheetPdfMaxMB)) {
+        $c.Enabled = ($on -and $isSheet)
+    }
+    foreach ($c in @($lblImgPaper, $cmbImgPaper, $lblImgOrient, $cmbImgOrient, $lblImgCols, $txtImgCols, $lblImgRows, $txtImgRows, $lblImgQ, $txtImgQ, $lblImgMaxW, $txtImgMaxW, $lblImgMaxPages, $txtImgMaxPages, $lblImgMaxMB, $txtImgMaxMB)) {
+        $c.Enabled = ($on -and (-not $isSheet))
+    }
+}
+$chkImgPdf.Add_CheckedChanged($updatePdfUiState)
+$cmbPdfMode.Add_SelectedIndexChanged($updatePdfUiState)
+& $updatePdfUiState
 
 $lblStatus = New-Object System.Windows.Forms.Label
 $lblStatus.Text = "待機中"
 if ($script:ConfigLoadWarning) { $lblStatus.Text = $script:ConfigLoadWarning }
-$lblStatus.Location = New-Object System.Drawing.Point(15, 345)
+$lblStatus.Location = New-Object System.Drawing.Point(15, 449)
 $lblStatus.Size = New-Object System.Drawing.Size(530, 20)
 $form.Controls.Add($lblStatus)
 
 $btnRun = New-Object System.Windows.Forms.Button
 $btnRun.Text = "CSV化・分割保存を実行"
-$btnRun.Location = New-Object System.Drawing.Point(175, 378)
+$btnRun.Location = New-Object System.Drawing.Point(175, 480)
 $btnRun.Size = New-Object System.Drawing.Size(210, 36)
 $btnRun.Add_Click({
     $src = $txtSrc.Text.Trim()
@@ -6075,7 +8440,42 @@ $btnRun.Add_Click({
     }
     try {
         $btnRun.Enabled = $false
-        Save-Config -SrcDir $src -OutDir $out -Prefix $prefix -IncludeSubFolder $incSub -TargetCount $txtCount.Text.Trim() -SkipHiddenSheet $chkSkipHiddenSheet.Checked -SkipHiddenRow $chkSkipHiddenRow.Checked -IncludeXlsm $chkIncludeXlsm.Checked -ExportImagesToPdf $chkImgPdf.Checked -ImgPdfPaper ([string]$cmbImgPaper.SelectedItem) -ImgPdfOrientation ([string]$cmbImgOrient.SelectedItem) -ImgPdfCols $imgColsText -ImgPdfRows $imgRowsText -ImgPdfJpegQuality $imgQText -ImgPdfMaxWidthPx $imgMaxWText -ImgPdfMaxPages $imgMaxPagesText -ImgPdfMaxSizeMB $imgMaxMBText
+    $selectedPdfMode = if ($cmbPdfMode.SelectedIndex -eq 1) { "Image" } else { "Sheet" }
+    $sheetQText = $txtSheetPdfQ.Text.Trim()
+    $sheetQVal = 80
+    if (-not [int]::TryParse($sheetQText, [ref]$sheetQVal) -or $sheetQVal -lt 30 -or $sheetQVal -gt 98) {
+        [System.Windows.Forms.MessageBox]::Show("シートPDFの画像JPEG品質は 30～98 の整数で入力してください。" + [Environment]::NewLine + "入力値: $sheetQText", "エラー") | Out-Null
+        return
+    }
+    $sheetMaxWText = $txtSheetPdfMaxW.Text.Trim()
+    $sheetMaxWVal = 1600
+    if (-not [int]::TryParse($sheetMaxWText, [ref]$sheetMaxWVal) -or $sheetMaxWVal -lt 0) {
+        [System.Windows.Forms.MessageBox]::Show("シートPDFの最大画像幅pxは 0 以上の整数で入力してください（0 = 原寸）。" + [Environment]::NewLine + "入力値: $sheetMaxWText", "エラー") | Out-Null
+        return
+    }
+    $sheetMaxPagesText = $txtSheetPdfMaxPages.Text.Trim()
+    $sheetMaxPagesVal = 100
+    if (-not [int]::TryParse($sheetMaxPagesText, [ref]$sheetMaxPagesVal) -or $sheetMaxPagesVal -lt 0) {
+        [System.Windows.Forms.MessageBox]::Show("シートPDFの最大ページは 0 以上の整数で入力してください（0 = 無制限）。" + [Environment]::NewLine + "入力値: $sheetMaxPagesText", "エラー") | Out-Null
+        return
+    }
+    $sheetMaxMBText = $txtSheetPdfMaxMB.Text.Trim()
+    $sheetMaxMBVal = 50.0
+    if (-not [double]::TryParse($sheetMaxMBText, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$sheetMaxMBVal) -or $sheetMaxMBVal -lt 0) {
+        [System.Windows.Forms.MessageBox]::Show("シートPDFの最大MBは 0 以上の数値で入力してください（0 = 無制限）。" + [Environment]::NewLine + "入力値: $sheetMaxMBText", "エラー") | Out-Null
+        return
+    }
+    $sheetPdfOpt = New-Object ExcelSheetPdfOptions
+    $sheetPdfOpt.MaxPages = [int]$sheetMaxPagesVal
+    $sheetPdfOpt.MaxSizeMB = [double]$sheetMaxMBVal
+    $sheetPdfOpt.JpegQuality = [int]$sheetQVal
+    $sheetPdfOpt.MaxImageWidthPx = [int]$sheetMaxWVal
+    $sheetPdfOpt.OptimizeImages = $true
+    $sheetPdfOpt.FitToOnePageWide = $chkSheetPdfFitWidth.Checked
+    $sheetPdfOpt.IncludeHiddenSheets = $chkSheetPdfIncludeHidden.Checked
+    $sheetPdfOpt.OnlyVisualSheets = $chkSheetPdfOnlyVisual.Checked
+    $sheetPdfOpt.DropBlankPages = $true
+        Save-Config -SrcDir $src -OutDir $out -Prefix $prefix -IncludeSubFolder $incSub -TargetCount $txtCount.Text.Trim() -SkipHiddenSheet $chkSkipHiddenSheet.Checked -SkipHiddenRow $chkSkipHiddenRow.Checked -IncludeXlsm $chkIncludeXlsm.Checked -ExportImagesToPdf $chkImgPdf.Checked -ImgPdfPaper ([string]$cmbImgPaper.SelectedItem) -ImgPdfOrientation ([string]$cmbImgOrient.SelectedItem) -ImgPdfCols $imgColsText -ImgPdfRows $imgRowsText -ImgPdfJpegQuality $imgQText -ImgPdfMaxWidthPx $imgMaxWText -ImgPdfMaxPages $imgMaxPagesText -ImgPdfMaxSizeMB $imgMaxMBText -PdfMode $selectedPdfMode -SheetPdfOnlyVisual $chkSheetPdfOnlyVisual.Checked -SheetPdfFitWidth $chkSheetPdfFitWidth.Checked -SheetPdfIncludeHidden $chkSheetPdfIncludeHidden.Checked -SheetPdfJpegQuality $sheetQText -SheetPdfMaxImageWidthPx $sheetMaxWText -SheetPdfMaxPages $sheetMaxPagesText -SheetPdfMaxSizeMB $sheetMaxMBText
         $targetCount = $parsedCount
                 $imgPdfOpt = New-Object ExcelImgPdfOptions
         $imgPdfOpt.PaperSize = [string]$cmbImgPaper.SelectedItem
@@ -6086,7 +8486,7 @@ $btnRun.Add_Click({
         $imgPdfOpt.MaxWidthPx = [int]$imgMaxWVal
         $imgPdfOpt.MaxPages = [int]$imgMaxPagesVal
         $imgPdfOpt.MaxSizeMB = [double]$imgMaxMBVal
-        Invoke-ExcelToCsv -SrcDir $src -OutDir $out -Prefix $prefix -IncludeSubFolder $incSub -TargetCount $targetCount -SkipHiddenSheet $chkSkipHiddenSheet.Checked -SkipHiddenRow $chkSkipHiddenRow.Checked -IncludeXlsm $chkIncludeXlsm.Checked -StatusLabel $lblStatus -ExportImagesToPdf $chkImgPdf.Checked -ImgPdfOptions $imgPdfOpt
+        Invoke-ExcelToCsv -SrcDir $src -OutDir $out -Prefix $prefix -IncludeSubFolder $incSub -TargetCount $targetCount -SkipHiddenSheet $chkSkipHiddenSheet.Checked -SkipHiddenRow $chkSkipHiddenRow.Checked -IncludeXlsm $chkIncludeXlsm.Checked -StatusLabel $lblStatus -ExportImagesToPdf $chkImgPdf.Checked -ImgPdfOptions $imgPdfOpt -PdfMode $selectedPdfMode -SheetPdfOptions $sheetPdfOpt
     } catch {
         $lblStatus.Text = "エラー発生"
         $errFileLine = if ($script:LastErrorFile) { "`n対象ファイル: $($script:LastErrorFile)" } else { "" }
