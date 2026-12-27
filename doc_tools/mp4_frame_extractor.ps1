@@ -121,11 +121,6 @@ public class Mp4ExtractSummary {
     public string Message;
     public List<string> PdfFiles = new List<string>();
     public int PdfCount;
-    public int AudioCount;
-    public int TranscriptCount;
-    public int AudioWarningCount;
-    public List<string> AudioFiles = new List<string>();
-    public List<string> TranscriptFiles = new List<string>();
 }
 
 public class FastMp4FrameExtractor {
@@ -150,7 +145,6 @@ public class FastMp4FrameExtractor {
 
     public static void RequestCancel() {
         cancelRequested = true;
-        Mp4AudioTools.RequestCancel();
         lock (processLock) {
             KillProcess(currentProcess);
         }
@@ -158,7 +152,6 @@ public class FastMp4FrameExtractor {
 
     public static void ResetCancel() {
         cancelRequested = false;
-        Mp4AudioTools.ResetCancel();
     }
 
     private static void KillProcess(Process p) {
@@ -754,26 +747,6 @@ public class FastMp4FrameExtractor {
     }
 
     public static Mp4ExtractSummary ExtractDetailed(string inputPath, string outputDir, double intervalValue, string intervalUnit, double threshold, string compareMode, string extractMode, string imageFormat, int jpegQuality, string ffmpegPath, bool includeSubfolders, string scriptDir, Mp4PdfOptions pdfOptions) {
-        return ExtractDetailed(inputPath, outputDir, intervalValue, intervalUnit, threshold, compareMode, extractMode, imageFormat, jpegQuality, ffmpegPath, includeSubfolders, scriptDir, pdfOptions, null);
-    }
-
-    // 音声抽出・ローカル文字起こし付きの入口（audioOptions が null または両方オフなら従来どおり）
-    public static string ExtractWithAudio(string inputPath, string outputDir, double intervalValue, string intervalUnit, double threshold, string compareMode, string extractMode, string imageFormat, int jpegQuality, string ffmpegPath, bool includeSubfolders, string outputMode, string paperSize, string orientation, int cols, int rows, int maxPages, double maxSizeMB, int maxWidthPx, Mp4AudioOptions audioOptions) {
-        Mp4PdfOptions opt = new Mp4PdfOptions();
-        if (!string.IsNullOrEmpty(outputMode)) opt.OutputMode = outputMode;
-        if (!string.IsNullOrEmpty(paperSize)) opt.PaperSize = paperSize;
-        if (!string.IsNullOrEmpty(orientation)) opt.Orientation = orientation;
-        opt.Cols = cols;
-        opt.Rows = rows;
-        opt.MaxPages = maxPages;
-        opt.MaxSizeMB = maxSizeMB;
-        opt.MaxWidthPx = maxWidthPx;
-        opt.JpegQuality = jpegQuality;
-        Mp4ExtractSummary s = ExtractDetailed(inputPath, outputDir, intervalValue, intervalUnit, threshold, compareMode, extractMode, imageFormat, jpegQuality, ffmpegPath, includeSubfolders, "", opt, audioOptions);
-        return s.Message;
-    }
-
-    public static Mp4ExtractSummary ExtractDetailed(string inputPath, string outputDir, double intervalValue, string intervalUnit, double threshold, string compareMode, string extractMode, string imageFormat, int jpegQuality, string ffmpegPath, bool includeSubfolders, string scriptDir, Mp4PdfOptions pdfOptions, Mp4AudioOptions audioOptions) {
         Stopwatch sw = Stopwatch.StartNew();
         isRunning = true;
         progressPercent = 0;
@@ -786,15 +759,6 @@ public class FastMp4FrameExtractor {
             if (threshold < 0 || threshold > 100) throw new ArgumentException("類似度しきい値は 0～100 の範囲で指定してください。");
             if (jpegQuality < 1 || jpegQuality > 100) throw new ArgumentException("JPEG品質は 1～100 の範囲で指定してください。");
             if (pdfOptions == null) pdfOptions = new Mp4PdfOptions();
-            if (audioOptions == null) audioOptions = new Mp4AudioOptions();
-            bool wantAudio = audioOptions.ExportAudio;
-            bool wantTranscript = audioOptions.Transcribe;
-            string whisperCli = "";
-            string whisperModel = "";
-            if (wantTranscript) {
-                whisperCli = Mp4AudioTools.FindWhisperCli(audioOptions.WhisperCliPath, scriptDir);
-                whisperModel = Mp4AudioTools.FindWhisperModel(audioOptions.WhisperModelPath, scriptDir);
-            }
             if (pdfOptions.Cols < 1 || pdfOptions.Cols > 10) throw new ArgumentException("PDF の列数は 1～10 の整数で指定してください。");
             if (pdfOptions.Rows < 1 || pdfOptions.Rows > 10) throw new ArgumentException("PDF の行数は 1～10 の整数で指定してください。");
             if (pdfOptions.MaxPages < 0) throw new ArgumentException("1PDFあたりの最大ページ数は 0 以上の整数で指定してください。");
@@ -852,15 +816,6 @@ public class FastMp4FrameExtractor {
                 logHead.Append("PDF: 用紙 " + pdfOptions.PaperSize + " " + pdfOptions.Orientation + " / " + pdfOptions.Cols.ToString(CultureInfo.InvariantCulture) + "列 x " + pdfOptions.Rows.ToString(CultureInfo.InvariantCulture) + "行 / 最大ページ数 " + pdfOptions.MaxPages.ToString(CultureInfo.InvariantCulture) + " / 最大サイズ " + Inv(pdfOptions.MaxSizeMB) + " MB / PDF内JPEG品質 " + pdfOptions.JpegQuality.ToString(CultureInfo.InvariantCulture) + "\r\n");
             }
             logHead.Append("最大横幅(px): " + (pdfOptions.MaxWidthPx > 0 ? pdfOptions.MaxWidthPx.ToString(CultureInfo.InvariantCulture) : "0 (元の解像度のまま)") + "\r\n");
-            if (wantAudio || wantTranscript) {
-                logHead.Append("音声ファイル書き出し: " + (wantAudio ? ("する (" + (audioOptions.IsWav() ? "wav 16kHz モノラル" : "mp3 128kbps") + ")") : "しない") + "\r\n");
-                logHead.Append("ローカル文字起こし (whisper.cpp): " + (wantTranscript ? "する" : "しない") + "\r\n");
-                if (wantTranscript) {
-                    logHead.Append("whisper-cli: " + (whisperCli.Length > 0 ? whisperCli : "(見つかりません)") + "\r\n");
-                    logHead.Append("モデル: " + (whisperModel.Length > 0 ? whisperModel : "(見つかりません)") + "\r\n");
-                    logHead.Append("言語: " + audioOptions.Language + " / スレッド数: " + (audioOptions.Threads > 0 ? audioOptions.Threads.ToString(CultureInfo.InvariantCulture) : "自動") + " / SRT保存: " + (audioOptions.SaveSrt ? "する" : "しない") + "\r\n");
-                }
-            }
             logHead.Append("対象動画数: " + videos.Count.ToString(CultureInfo.InvariantCulture) + " 件\r\n\r\n");
             File.WriteAllText(logPath, logHead.ToString(), new UTF8Encoding(true));
 
@@ -938,9 +893,6 @@ public class FastMp4FrameExtractor {
                     }
                     st.PdfFrames.Clear();
                 }
-                if ((wantAudio || wantTranscript) && !cancelRequested) {
-                    ProcessAudioForVideo(st, ff, outputDir, audioOptions, wantAudio, wantTranscript, whisperCli, whisperModel, logPath, sum);
-                }
                 foreach (string row in st.CsvRows) csv.Append(row + "\r\n");
                 sum.SampledCount += st.Sampled;
                 sum.SavedCount += st.SavedCount;
@@ -954,14 +906,7 @@ public class FastMp4FrameExtractor {
             string endStamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
             AppendLog(logPath, "\r\n=== " + (sum.Cancelled ? "キャンセル" : "処理完了") + " (" + endStamp + ") ===\r\n" +
                 "動画: " + sum.VideoCount + " 件 / エラー: " + sum.ErrorCount + " 件 / 抽出: " + sum.SampledCount + " 枚 / 保存: " + sum.SavedCount + " 枚 / スキップ: " + sum.SkippedCount + " 枚 / 所要 " + sum.ElapsedSec.ToString("0.00", CultureInfo.InvariantCulture) + " 秒\r\n");
-            if (wantAudio || wantTranscript) {
-                AppendLog(logPath, "音声ファイル: " + sum.AudioCount.ToString(CultureInfo.InvariantCulture) + " 件 / 文字起こし: " + sum.TranscriptCount.ToString(CultureInfo.InvariantCulture) + " 件 / 音声関連の警告: " + sum.AudioWarningCount.ToString(CultureInfo.InvariantCulture) + " 件\r\n");
-            }
             sum.PdfCount = sum.PdfFiles.Count;
-            string audioLine = "";
-            if (wantAudio) audioLine += "\n音声ファイル: " + sum.AudioCount.ToString(CultureInfo.InvariantCulture) + " 件";
-            if (wantTranscript) audioLine += "\n文字起こし: " + sum.TranscriptCount.ToString(CultureInfo.InvariantCulture) + " 件";
-            if ((wantAudio || wantTranscript) && sum.AudioWarningCount > 0) audioLine += "\n音声関連の警告: " + sum.AudioWarningCount.ToString(CultureInfo.InvariantCulture) + " 件（処理ログを確認してください）";
             string pdfLine = "";
             if (wantPdf) {
                 pdfLine = "\nPDF: " + sum.PdfCount.ToString(CultureInfo.InvariantCulture) + " ファイル";
@@ -975,7 +920,7 @@ public class FastMp4FrameExtractor {
             sum.Message = (sum.Cancelled ? "キャンセルしました。" : "処理が完了しました。") +
                 "\n動画数: " + sum.VideoCount + " 件" + (sum.ErrorCount > 0 ? "（エラー " + sum.ErrorCount + " 件）" : "") +
                 "\n抽出フレーム数: " + sum.SampledCount + " 枚" +
-                "\n保存: " + sum.SavedCount + " 枚 / スキップ（類似）: " + sum.SkippedCount + " 枚" + pdfLine + audioLine +
+                "\n保存: " + sum.SavedCount + " 枚 / スキップ（類似）: " + sum.SkippedCount + " 枚" + pdfLine +
                 "\n所要時間: " + sum.ElapsedSec.ToString("0.00", CultureInfo.InvariantCulture) + " 秒" +
                 "\n一覧CSV: " + csvPath +
                 "\n処理ログ: " + logPath +
@@ -988,455 +933,6 @@ public class FastMp4FrameExtractor {
         }
     }
 
-    // 1本の動画について音声書き出しとローカル文字起こしを行う（失敗しても警告ログのみで続行）
-    private static void ProcessAudioForVideo(VideoState st, string ff, string outputDir, Mp4AudioOptions ao, bool wantAudio, bool wantTranscript, string whisperCli, string whisperModel, string logPath, Mp4ExtractSummary sum) {
-        string label = st.VideoLabel;
-        try {
-            if (wantAudio) {
-                bool wav = ao.IsWav();
-                string ext = wav ? ".wav" : ".mp3";
-                string audioPath = Path.Combine(outputDir, st.BaseName + ext);
-                progressText = label + " : 音声ファイルを書き出し中 (" + (wav ? "wav" : "mp3") + ")";
-                Mp4AudioResult ar = Mp4AudioTools.ExtractAudio(ff, st.VideoPath, audioPath, wav ? "wav" : "mp3");
-                if (ar.Cancelled) {
-                    sum.Cancelled = true;
-                    AppendLog(logPath, "[" + label + "] 音声書き出しをキャンセルしました\r\n");
-                    return;
-                } else if (ar.NoAudio) {
-                    sum.AudioWarningCount++;
-                    AppendLog(logPath, "[" + label + "] 警告: 音声ストリームがないため音声抽出をスキップしました\r\n");
-                } else if (ar.Ok) {
-                    sum.AudioCount++;
-                    sum.AudioFiles.Add(audioPath);
-                    FileInfo fi = new FileInfo(audioPath);
-                    AppendLog(logPath, "[" + label + "] 音声出力: " + Path.GetFileName(audioPath) + " (" + (fi.Length / 1024.0).ToString("0.0", CultureInfo.InvariantCulture) + " KB)\r\n");
-                } else {
-                    sum.AudioWarningCount++;
-                    AppendLog(logPath, "[" + label + "] 警告: " + ar.Message + "\r\n");
-                }
-            }
-            if (wantTranscript && !cancelRequested) {
-                if (whisperCli.Length == 0 || whisperModel.Length == 0) {
-                    sum.AudioWarningCount++;
-                    AppendLog(logPath, "[" + label + "] 警告: whisper-cli またはモデル(.bin)が見つからないため文字起こしをスキップしました\r\n");
-                    return;
-                }
-                progressText = label + " : ローカル文字起こし中 (whisper.cpp)";
-                Mp4TranscribeResult tr = Mp4AudioTools.RunWhisperTranscribe(ff, whisperCli, whisperModel, st.VideoPath, outputDir, st.BaseName, ao.Language, ao.Threads, ao.SaveSrt);
-                if (tr.Cancelled) {
-                    sum.Cancelled = true;
-                    AppendLog(logPath, "[" + label + "] 文字起こしをキャンセルしました\r\n");
-                } else if (tr.NoAudio) {
-                    sum.AudioWarningCount++;
-                    AppendLog(logPath, "[" + label + "] 警告: 音声ストリームがないため文字起こしをスキップしました\r\n");
-                } else if (tr.Ok) {
-                    sum.TranscriptCount++;
-                    sum.TranscriptFiles.Add(tr.TranscriptPath);
-                    string srtInfo = tr.SrtPath.Length > 0 ? " / SRT: " + Path.GetFileName(tr.SrtPath) : "";
-                    AppendLog(logPath, "[" + label + "] 文字起こし出力: " + Path.GetFileName(tr.TranscriptPath) + " (発言 " + tr.SegmentCount.ToString(CultureInfo.InvariantCulture) + " 件)" + srtInfo + "\r\n");
-                } else {
-                    sum.AudioWarningCount++;
-                    AppendLog(logPath, "[" + label + "] 警告: " + tr.Message + "\r\n");
-                }
-            }
-        } catch (Exception ex) {
-            if (cancelRequested) {
-                sum.Cancelled = true;
-            } else {
-                sum.AudioWarningCount++;
-                AppendLog(logPath, "[" + label + "] 警告: 音声処理でエラー: " + ex.Message + "\r\n");
-            }
-        }
-    }
-}
-
-// ===================== 音声抽出・ローカル文字起こし（完全オフライン / whisper.cpp） =====================
-public class Mp4AudioOptions {
-    public bool ExportAudio = false;
-    public string AudioFormat = "mp3";
-    public bool Transcribe = false;
-    public string WhisperCliPath = "";
-    public string WhisperModelPath = "";
-    public string Language = "ja";
-    public int Threads = 0;
-    public bool SaveSrt = true;
-
-    public Mp4AudioOptions() { }
-
-    public bool IsWav() {
-        if (AudioFormat == null) return false;
-        return AudioFormat.Trim().ToLowerInvariant().StartsWith("wav");
-    }
-}
-
-public class Mp4AudioResult {
-    public bool Ok = false;
-    public bool NoAudio = false;
-    public bool Cancelled = false;
-    public string Message = "";
-    public string OutputPath = "";
-}
-
-public class Mp4TranscribeResult {
-    public bool Ok = false;
-    public bool NoAudio = false;
-    public bool Cancelled = false;
-    public string Message = "";
-    public string TranscriptPath = "";
-    public string SrtPath = "";
-    public int SegmentCount = 0;
-}
-
-public class Mp4AudioTools {
-    private static volatile bool cancelRequested = false;
-    private static Process currentProcess = null;
-    private static readonly object processLock = new object();
-
-    public static bool IsCancelRequested { get { return cancelRequested; } }
-
-    public static void RequestCancel() {
-        cancelRequested = true;
-        lock (processLock) {
-            KillProcess(currentProcess);
-        }
-    }
-
-    public static void ResetCancel() {
-        cancelRequested = false;
-    }
-
-    private static void KillProcess(Process p) {
-        if (p == null) return;
-        try {
-            if (!p.HasExited) p.Kill();
-        } catch { }
-    }
-
-    private static string Quote(string path) {
-        return "\"" + path + "\"";
-    }
-
-    private static string FindOnPath(string exeName) {
-        string pathEnv = Environment.GetEnvironmentVariable("PATH");
-        if (string.IsNullOrEmpty(pathEnv)) return null;
-        string[] dirs = pathEnv.Split(Path.PathSeparator);
-        foreach (string d in dirs) {
-            string dir = d.Trim().Trim('"');
-            if (dir.Length == 0) continue;
-            try {
-                string full = Path.Combine(dir, exeName);
-                if (File.Exists(full)) return full;
-            } catch { }
-        }
-        return null;
-    }
-
-    // whisper-cli.exe / main.exe の検出（指定パス > スクリプトと同じフォルダ > PATH）
-    public static string FindWhisperCli(string userPath, string scriptDir) {
-        if (!string.IsNullOrEmpty(userPath)) {
-            string u = userPath.Trim().Trim('"');
-            if (u.Length > 0 && File.Exists(u)) return Path.GetFullPath(u);
-        }
-        string[] names = new string[] { "whisper-cli.exe", "main.exe", "whisper-cli", "whisper" };
-        if (!string.IsNullOrEmpty(scriptDir)) {
-            foreach (string n in names) {
-                string p = Path.Combine(scriptDir, n);
-                if (File.Exists(p)) return p;
-            }
-        }
-        foreach (string n in names) {
-            string found = FindOnPath(n);
-            if (found != null) return found;
-        }
-        return "";
-    }
-
-    // モデル ggml-*.bin の検出（指定パス > スクリプトと同じフォルダ > models サブフォルダ）
-    public static string FindWhisperModel(string userPath, string scriptDir) {
-        if (!string.IsNullOrEmpty(userPath)) {
-            string u = userPath.Trim().Trim('"');
-            if (u.Length > 0 && File.Exists(u)) return Path.GetFullPath(u);
-        }
-        if (string.IsNullOrEmpty(scriptDir) || !Directory.Exists(scriptDir)) return "";
-        string[] dirs = new string[] { scriptDir, Path.Combine(scriptDir, "models") };
-        foreach (string d in dirs) {
-            try {
-                if (!Directory.Exists(d)) continue;
-                string[] files = Directory.GetFiles(d, "ggml-*.bin");
-                if (files.Length > 0) {
-                    Array.Sort(files, StringComparer.OrdinalIgnoreCase);
-                    return files[0];
-                }
-            } catch { }
-        }
-        return "";
-    }
-
-    private class ProcResult {
-        public int ExitCode = -1;
-        public string StdOut = "";
-        public string StdErr = "";
-        public bool Cancelled = false;
-        public string StartError = "";
-    }
-
-    private static ProcResult RunProcess(string exe, string args) {
-        ProcResult r = new ProcResult();
-        ProcessStartInfo psi = new ProcessStartInfo();
-        psi.FileName = exe;
-        psi.Arguments = args;
-        psi.UseShellExecute = false;
-        psi.CreateNoWindow = true;
-        psi.RedirectStandardOutput = true;
-        psi.RedirectStandardError = true;
-        psi.StandardOutputEncoding = new UTF8Encoding(false);
-        psi.StandardErrorEncoding = new UTF8Encoding(false);
-        Process p = new Process();
-        p.StartInfo = psi;
-        StringBuilder so = new StringBuilder();
-        StringBuilder se = new StringBuilder();
-        p.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e) {
-            if (e.Data != null) { lock (so) { so.AppendLine(e.Data); } }
-        };
-        p.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e) {
-            if (e.Data != null) { lock (se) { if (se.Length < 200000) se.AppendLine(e.Data); } }
-        };
-        try {
-            p.Start();
-        } catch (Exception ex) {
-            r.StartError = ex.Message;
-            p.Dispose();
-            return r;
-        }
-        p.BeginOutputReadLine();
-        p.BeginErrorReadLine();
-        lock (processLock) {
-            currentProcess = p;
-            if (cancelRequested) KillProcess(p);
-        }
-        try {
-            // 時間制限付きで待ち、キャンセル時に子プロセスが残っても固まらないようにする
-            while (!p.WaitForExit(200)) {
-                if (cancelRequested) KillProcess(p);
-            }
-        } catch { }
-        try { p.CancelOutputRead(); } catch { }
-        try { p.CancelErrorRead(); } catch { }
-        lock (processLock) {
-            if (currentProcess == p) currentProcess = null;
-        }
-        try { r.ExitCode = p.ExitCode; } catch { r.ExitCode = -1; }
-        r.Cancelled = cancelRequested;
-        lock (so) { r.StdOut = so.ToString(); }
-        lock (se) { r.StdErr = se.ToString(); }
-        p.Dispose();
-        return r;
-    }
-
-    private static string Tail(string s, int max) {
-        if (s == null) return "";
-        s = s.Trim();
-        if (s.Length <= max) return s;
-        return s.Substring(s.Length - max);
-    }
-
-    // 音声ストリームの有無（ffmpeg -i の情報から Audio: を探す）。判定できないときは true を返し、実際の変換結果で判断する。
-    public static bool HasAudioStream(string ffmpegPath, string videoPath) {
-        ProcResult r = RunProcess(ffmpegPath, "-hide_banner -i " + Quote(videoPath));
-        if (r.StartError.Length > 0) return true;
-        string text = r.StdErr + "\n" + r.StdOut;
-        if (text.IndexOf("Audio:", StringComparison.OrdinalIgnoreCase) >= 0) return true;
-        if (text.IndexOf("Video:", StringComparison.OrdinalIgnoreCase) >= 0 || text.IndexOf("Duration:", StringComparison.OrdinalIgnoreCase) >= 0) return false;
-        return true;
-    }
-
-    public static string GetDurationText(string ffmpegPath, string videoPath) {
-        ProcResult r = RunProcess(ffmpegPath, "-hide_banner -i " + Quote(videoPath));
-        System.Text.RegularExpressions.Match m = System.Text.RegularExpressions.Regex.Match(r.StdErr, @"Duration:\s*(\d+):(\d+):(\d+)(?:\.\d+)?");
-        if (!m.Success) return "";
-        return m.Groups[1].Value.PadLeft(2, '0') + ":" + m.Groups[2].Value.PadLeft(2, '0') + ":" + m.Groups[3].Value.PadLeft(2, '0');
-    }
-
-    private static bool LooksLikeNoAudio(string err) {
-        if (err == null) return false;
-        return err.IndexOf("does not contain any stream", StringComparison.OrdinalIgnoreCase) >= 0
-            || err.IndexOf("matches no streams", StringComparison.OrdinalIgnoreCase) >= 0
-            || err.IndexOf("Output file does not contain any stream", StringComparison.OrdinalIgnoreCase) >= 0;
-    }
-
-    // 音声ファイルの書き出し。format: "mp3" または "wav"（先頭一致で判定）
-    public static Mp4AudioResult ExtractAudio(string ffmpegPath, string videoPath, string outputPath, string format) {
-        Mp4AudioResult res = new Mp4AudioResult();
-        res.OutputPath = outputPath;
-        if (cancelRequested) { res.Cancelled = true; res.Message = "キャンセルされました。"; return res; }
-        if (!HasAudioStream(ffmpegPath, videoPath)) {
-            res.NoAudio = true;
-            res.Message = "音声ストリームがありません。";
-            return res;
-        }
-        bool wav = format != null && format.Trim().ToLowerInvariant().StartsWith("wav");
-        string dir = Path.GetDirectoryName(outputPath);
-        if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
-        ProcResult r;
-        if (wav) {
-            r = RunProcess(ffmpegPath, "-hide_banner -loglevel error -y -i " + Quote(videoPath) + " -vn -ac 1 -ar 16000 -c:a pcm_s16le " + Quote(outputPath));
-        } else {
-            r = RunProcess(ffmpegPath, "-hide_banner -loglevel error -y -i " + Quote(videoPath) + " -vn -c:a libmp3lame -b:a 128k " + Quote(outputPath));
-            if (r.ExitCode != 0 && !r.Cancelled && r.StdErr.IndexOf("libmp3lame", StringComparison.OrdinalIgnoreCase) >= 0) {
-                r = RunProcess(ffmpegPath, "-hide_banner -loglevel error -y -i " + Quote(videoPath) + " -vn -c:a mp3 -b:a 128k " + Quote(outputPath));
-            }
-        }
-        if (r.Cancelled) { res.Cancelled = true; res.Message = "キャンセルされました。"; TryDelete(outputPath); return res; }
-        if (r.StartError.Length > 0) { res.Message = "ffmpeg を起動できませんでした: " + r.StartError; return res; }
-        if (r.ExitCode != 0 || !File.Exists(outputPath) || new FileInfo(outputPath).Length == 0) {
-            TryDelete(outputPath);
-            if (LooksLikeNoAudio(r.StdErr)) {
-                res.NoAudio = true;
-                res.Message = "音声ストリームがありません。";
-            } else {
-                res.Message = "音声の書き出しに失敗しました (終了コード " + r.ExitCode.ToString(CultureInfo.InvariantCulture) + "): " + Tail(r.StdErr, 400);
-            }
-            return res;
-        }
-        res.Ok = true;
-        res.Message = "OK";
-        return res;
-    }
-
-    // whisper.cpp 用の 16kHz モノラル PCM WAV を作る
-    public static Mp4AudioResult MakeWhisperWav(string ffmpegPath, string videoPath, string wavPath) {
-        return ExtractAudio(ffmpegPath, videoPath, wavPath, "wav");
-    }
-
-    private static void TryDelete(string path) {
-        try {
-            if (!string.IsNullOrEmpty(path) && File.Exists(path)) File.Delete(path);
-        } catch { }
-    }
-
-    private static string FormatHms(string h, string m, string s) {
-        int hh = int.Parse(h, CultureInfo.InvariantCulture);
-        return hh.ToString("00", CultureInfo.InvariantCulture) + ":" + m.PadLeft(2, '0') + ":" + s.PadLeft(2, '0');
-    }
-
-    private static bool IsAllDigits(string s) {
-        if (string.IsNullOrEmpty(s)) return false;
-        for (int k = 0; k < s.Length; k++) {
-            if (s[k] < '0' || s[k] > '9') return false;
-        }
-        return true;
-    }
-
-    // SRT 本文を解析して "[HH:MM:SS - HH:MM:SS] 発言" の行リストにする
-    public static List<string> ParseSrtToLines(string srtText) {
-        List<string> lines = new List<string>();
-        if (string.IsNullOrEmpty(srtText)) return lines;
-        string text = srtText;
-        if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
-        text = text.Replace("\r\n", "\n").Replace("\r", "\n");
-        string[] src = text.Split('\n');
-        System.Text.RegularExpressions.Regex timeRe = new System.Text.RegularExpressions.Regex(@"(\d{1,3}):(\d{1,2}):(\d{1,2})(?:[,.]\d{1,3})?\s*-->\s*(\d{1,3}):(\d{1,2}):(\d{1,2})(?:[,.]\d{1,3})?");
-        int i = 0;
-        while (i < src.Length) {
-            System.Text.RegularExpressions.Match m = timeRe.Match(src[i]);
-            if (!m.Success) { i++; continue; }
-            string start = FormatHms(m.Groups[1].Value, m.Groups[2].Value, m.Groups[3].Value);
-            string end = FormatHms(m.Groups[4].Value, m.Groups[5].Value, m.Groups[6].Value);
-            i++;
-            List<string> parts = new List<string>();
-            while (i < src.Length && src[i].Trim().Length > 0) {
-                // 次のブロックの番号行（数字だけで、その次が時刻行）なら本文ではない
-                if (IsAllDigits(src[i].Trim()) && i + 1 < src.Length && timeRe.IsMatch(src[i + 1])) break;
-                string t = System.Text.RegularExpressions.Regex.Replace(src[i], @"<[^>]+>", "").Trim();
-                t = t.Trim('\uFEFF');
-                if (t.Length > 0) parts.Add(t);
-                i++;
-            }
-            if (parts.Count == 0) continue;
-            lines.Add("[" + start + " - " + end + "] " + string.Join(" ", parts.ToArray()));
-        }
-        return lines;
-    }
-
-    public static int CountSrtSegments(string srtText) {
-        return ParseSrtToLines(srtText).Count;
-    }
-
-    // NotebookLM 向けの文字起こし本文（見出し＋メタ情報＋発言行）
-    public static string ParseSrtToTimestampedTranscript(string srtText, string videoFileName, string durationText, string processedAt, string modelName, string language) {
-        List<string> lines = ParseSrtToLines(srtText);
-        StringBuilder sb = new StringBuilder();
-        sb.Append("# 文字起こし: " + (videoFileName == null ? "" : videoFileName) + "\r\n");
-        if (!string.IsNullOrEmpty(durationText)) sb.Append("動画の長さ: " + durationText + "\r\n");
-        if (!string.IsNullOrEmpty(processedAt)) sb.Append("処理日時: " + processedAt + "\r\n");
-        if (!string.IsNullOrEmpty(modelName)) sb.Append("モデル: " + modelName + "\r\n");
-        if (!string.IsNullOrEmpty(language)) sb.Append("言語: " + language + "\r\n");
-        sb.Append("発言数: " + lines.Count.ToString(CultureInfo.InvariantCulture) + "\r\n");
-        sb.Append("時刻の形式: [開始 - 終了]（時:分:秒。フレームPDFのしおりと同じ形式）\r\n");
-        sb.Append("\r\n");
-        foreach (string l in lines) sb.Append(l + "\r\n");
-        if (lines.Count == 0) sb.Append("（発言は検出されませんでした）\r\n");
-        return sb.ToString();
-    }
-
-    public static string ParseSrtToTranscript(string srtText, string videoFileName) {
-        return ParseSrtToTimestampedTranscript(srtText, videoFileName, "", "", "", "");
-    }
-
-    // 1本の動画をローカル whisper.cpp で文字起こしする
-    public static Mp4TranscribeResult RunWhisperTranscribe(string ffmpegPath, string whisperCli, string modelPath, string videoPath, string outputDir, string baseName, string language, int threads, bool saveSrt) {
-        Mp4TranscribeResult res = new Mp4TranscribeResult();
-        string tempWav = Path.Combine(outputDir, baseName + "_whisper_tmp_16k.wav");
-        string outPrefix = Path.Combine(outputDir, baseName + "_transcript");
-        string srtPath = outPrefix + ".srt";
-        string txtPath = outPrefix + ".txt";
-        try {
-            if (cancelRequested) { res.Cancelled = true; res.Message = "キャンセルされました。"; return res; }
-            if (string.IsNullOrEmpty(whisperCli) || !File.Exists(whisperCli)) { res.Message = "whisper-cli が見つかりません: " + whisperCli; return res; }
-            if (string.IsNullOrEmpty(modelPath) || !File.Exists(modelPath)) { res.Message = "whisper のモデル(.bin)が見つかりません: " + modelPath; return res; }
-            if (!Directory.Exists(outputDir)) Directory.CreateDirectory(outputDir);
-            TryDelete(tempWav);
-            Mp4AudioResult wav = MakeWhisperWav(ffmpegPath, videoPath, tempWav);
-            if (wav.Cancelled) { res.Cancelled = true; res.Message = "キャンセルされました。"; return res; }
-            if (wav.NoAudio) { res.NoAudio = true; res.Message = "音声ストリームがないため文字起こしをスキップしました。"; return res; }
-            if (!wav.Ok) { res.Message = "文字起こし用の音声準備に失敗しました: " + wav.Message; return res; }
-
-            string lang = string.IsNullOrEmpty(language) ? "ja" : language.Trim();
-            StringBuilder args = new StringBuilder();
-            args.Append("-m " + Quote(modelPath) + " -f " + Quote(tempWav) + " -l " + Quote(lang));
-            if (threads > 0) args.Append(" -t " + threads.ToString(CultureInfo.InvariantCulture));
-            args.Append(" -osrt -of " + Quote(outPrefix));
-            TryDelete(srtPath);
-            ProcResult r = RunProcess(whisperCli, args.ToString());
-            if (r.Cancelled) { res.Cancelled = true; res.Message = "キャンセルされました。"; return res; }
-            if (r.StartError.Length > 0) { res.Message = "whisper-cli を起動できませんでした: " + r.StartError; return res; }
-            if (!File.Exists(srtPath)) {
-                res.Message = "whisper-cli が SRT を出力しませんでした (終了コード " + r.ExitCode.ToString(CultureInfo.InvariantCulture) + "): " + Tail(r.StdErr + "\n" + r.StdOut, 400);
-                return res;
-            }
-            string srtText = File.ReadAllText(srtPath, new UTF8Encoding(false));
-            string duration = GetDurationText(ffmpegPath, videoPath);
-            string stamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
-            string body = ParseSrtToTimestampedTranscript(srtText, Path.GetFileName(videoPath), duration, stamp, Path.GetFileName(modelPath), lang);
-            File.WriteAllText(txtPath, body, new UTF8Encoding(true));
-            res.SegmentCount = CountSrtSegments(srtText);
-            res.TranscriptPath = txtPath;
-            if (saveSrt) {
-                res.SrtPath = srtPath;
-            } else {
-                TryDelete(srtPath);
-            }
-            res.Ok = true;
-            res.Message = "OK";
-            if (r.ExitCode != 0) res.Message = "OK (whisper-cli 終了コード " + r.ExitCode.ToString(CultureInfo.InvariantCulture) + ")";
-            return res;
-        } catch (Exception ex) {
-            res.Message = "文字起こしでエラー: " + ex.Message;
-            return res;
-        } finally {
-            TryDelete(tempWav);
-        }
-    }
 }
 
 // ===================== PDF 1.4 しおり付き multi-up 出力 (NotebookLM 向け) =====================
@@ -2005,24 +1501,6 @@ public class Mp4ExtractJob {
         worker.IsBackground = true;
         worker.Start();
     }
-
-    public void Start(string inputPath, string outputDir, double intervalValue, string intervalUnit, double threshold, string compareMode, string extractMode, string imageFormat, int jpegQuality, string ffmpegPath, bool includeSubfolders, string scriptDir, Mp4PdfOptions pdfOptions, Mp4AudioOptions audioOptions) {
-        Finished = false;
-        ErrorMessage = "";
-        Result = null;
-        FastMp4FrameExtractor.ResetCancel();
-        worker = new Thread(delegate() {
-            try {
-                Result = FastMp4FrameExtractor.ExtractDetailed(inputPath, outputDir, intervalValue, intervalUnit, threshold, compareMode, extractMode, imageFormat, jpegQuality, ffmpegPath, includeSubfolders, scriptDir, pdfOptions, audioOptions);
-            } catch (Exception ex) {
-                ErrorMessage = ex.Message;
-            } finally {
-                Finished = true;
-            }
-        });
-        worker.IsBackground = true;
-        worker.Start();
-    }
 }
 "@
 
@@ -2030,6 +1508,7 @@ Add-Type -TypeDefinition $fastMp4Cs -Language CSharp -ReferencedAssemblies @("Sy
 
 $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
 $configPath = Join-Path $scriptDir "mp4_frame_extractor_settings.json"
+$script:ConfigLoadWarning = $null
 
 function Load-Config {
     if (Test-Path -LiteralPath $configPath) {
@@ -2064,15 +1543,7 @@ function Save-Config {
         [string]$PdfRows,
         [string]$PdfMaxPages,
         [string]$PdfMaxSizeMB,
-        [string]$MaxWidthPx,
-        [bool]$ExportAudio,
-        [string]$AudioFormat,
-        [bool]$Transcribe,
-        [string]$WhisperCliPath,
-        [string]$WhisperModelPath,
-        [string]$WhisperLanguage,
-        [string]$WhisperThreads,
-        [bool]$SaveSrt
+        [string]$MaxWidthPx
     )
     $obj = [PSCustomObject]@{
         InputPath         = $InputPath
@@ -2094,14 +1565,6 @@ function Save-Config {
         PdfMaxPages       = $PdfMaxPages
         PdfMaxSizeMB      = $PdfMaxSizeMB
         MaxWidthPx        = $MaxWidthPx
-        ExportAudio       = $ExportAudio
-        AudioFormat       = $AudioFormat
-        Transcribe        = $Transcribe
-        WhisperCliPath    = $WhisperCliPath
-        WhisperModelPath  = $WhisperModelPath
-        WhisperLanguage   = $WhisperLanguage
-        WhisperThreads    = $WhisperThreads
-        SaveSrt           = $SaveSrt
     }
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     $json = $obj | ConvertTo-Json -Depth 2
@@ -2264,7 +1727,7 @@ $cfg = Load-Config
 # --- GUI フォーム構築 ---
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "MP4フレーム抽出ツール (高速版)"
-$form.Size = New-Object System.Drawing.Size(660, 740)
+$form.Size = New-Object System.Drawing.Size(660, 630)
 $form.AutoScroll = $true
 $form.StartPosition = "CenterScreen"
 $form.FormBorderStyle = "FixedDialog"
@@ -2575,7 +2038,7 @@ $grpPdf.Controls.Add($txtMaxPages)
 $lblMaxMB = New-Object System.Windows.Forms.Label
 $lblMaxMB.Text = "1PDFあたりの最大サイズMB (0=無制限):"
 $lblMaxMB.Location = New-Object System.Drawing.Point(320, 90)
-$lblMaxMB.Size = New-Object System.Drawing.Size(230, 20)
+$lblMaxMB.Size = New-Object System.Drawing.Size(224, 20)
 $grpPdf.Controls.Add($lblMaxMB)
 
 $txtMaxMB = New-Object System.Windows.Forms.TextBox
@@ -2590,159 +2053,8 @@ $lblPdfNote.Location = New-Object System.Drawing.Point(12, 120)
 $lblPdfNote.Size = New-Object System.Drawing.Size(600, 20)
 $grpPdf.Controls.Add($lblPdfNote)
 
-# --- 音声抽出・ローカル文字起こし（完全オフライン / whisper.cpp） ---
-$grpAudio = New-Object System.Windows.Forms.GroupBox
-$grpAudio.Text = "音声抽出・ローカル文字起こし（完全オフライン / whisper.cpp）"
-$grpAudio.Location = New-Object System.Drawing.Point(15, 434)
-$grpAudio.Size = New-Object System.Drawing.Size(623, 168)
-$form.Controls.Add($grpAudio)
-
-$chkAudio = New-Object System.Windows.Forms.CheckBox
-$chkAudio.Text = "音声ファイルを書き出す"
-$chkAudio.Location = New-Object System.Drawing.Point(12, 22)
-$chkAudio.Size = New-Object System.Drawing.Size(190, 22)
-$chkAudio.Checked = [bool](Get-CfgValue -Cfg $cfg -Name "ExportAudio" -Default $false)
-$grpAudio.Controls.Add($chkAudio)
-
-$lblAudioFmt = New-Object System.Windows.Forms.Label
-$lblAudioFmt.Text = "音声形式:"
-$lblAudioFmt.Location = New-Object System.Drawing.Point(215, 25)
-$lblAudioFmt.Size = New-Object System.Drawing.Size(65, 20)
-$grpAudio.Controls.Add($lblAudioFmt)
-
-$cmbAudioFmt = New-Object System.Windows.Forms.ComboBox
-$cmbAudioFmt.DropDownStyle = "DropDownList"
-$cmbAudioFmt.Location = New-Object System.Drawing.Point(282, 22)
-$cmbAudioFmt.Size = New-Object System.Drawing.Size(180, 22)
-[void]$cmbAudioFmt.Items.Add("mp3 (軽量・128kbps)")
-[void]$cmbAudioFmt.Items.Add("wav (16kHzモノラル)")
-$audioFmtSaved = [string](Get-CfgValue -Cfg $cfg -Name "AudioFormat" -Default "mp3 (軽量・128kbps)")
-$cmbAudioFmt.SelectedIndex = 0
-if ($cmbAudioFmt.Items.Contains($audioFmtSaved)) { $cmbAudioFmt.SelectedItem = $audioFmtSaved }
-elseif ($audioFmtSaved.ToLower().StartsWith("wav")) { $cmbAudioFmt.SelectedIndex = 1 }
-$grpAudio.Controls.Add($cmbAudioFmt)
-
-$chkTranscribe = New-Object System.Windows.Forms.CheckBox
-$chkTranscribe.Text = "ローカル文字起こしを実行（whisper.cpp・クラウド通信なし）"
-$chkTranscribe.Location = New-Object System.Drawing.Point(12, 48)
-$chkTranscribe.Size = New-Object System.Drawing.Size(380, 22)
-$chkTranscribe.Checked = [bool](Get-CfgValue -Cfg $cfg -Name "Transcribe" -Default $false)
-$grpAudio.Controls.Add($chkTranscribe)
-
-$chkSaveSrt = New-Object System.Windows.Forms.CheckBox
-$chkSaveSrt.Text = "SRT字幕ファイルも保存"
-$chkSaveSrt.Location = New-Object System.Drawing.Point(400, 48)
-$chkSaveSrt.Size = New-Object System.Drawing.Size(200, 22)
-$chkSaveSrt.Checked = [bool](Get-CfgValue -Cfg $cfg -Name "SaveSrt" -Default $true)
-$grpAudio.Controls.Add($chkSaveSrt)
-
-$lblWhisper = New-Object System.Windows.Forms.Label
-$lblWhisper.Text = "whisper-cli.exe:"
-$lblWhisper.Location = New-Object System.Drawing.Point(12, 78)
-$lblWhisper.Size = New-Object System.Drawing.Size(105, 20)
-$grpAudio.Controls.Add($lblWhisper)
-
-$txtWhisper = New-Object System.Windows.Forms.TextBox
-$txtWhisper.Location = New-Object System.Drawing.Point(120, 75)
-$txtWhisper.Size = New-Object System.Drawing.Size(362, 22)
-$whisperSaved = [string](Get-CfgValue -Cfg $cfg -Name "WhisperCliPath" -Default "")
-if (-not $whisperSaved) { $whisperSaved = [Mp4AudioTools]::FindWhisperCli("", $scriptDir) }
-$txtWhisper.Text = $whisperSaved
-$grpAudio.Controls.Add($txtWhisper)
-
-$btnWhisper = New-Object System.Windows.Forms.Button
-$btnWhisper.Text = "参照..."
-$btnWhisper.Location = New-Object System.Drawing.Point(488, 73)
-$btnWhisper.Size = New-Object System.Drawing.Size(80, 25)
-$btnWhisper.Add_Click({
-    $dlg = New-Object System.Windows.Forms.OpenFileDialog
-    $dlg.Title = "whisper-cli.exe を選択してください"
-    $dlg.Filter = "whisper-cli.exe|whisper-cli.exe;main.exe|実行ファイル (*.exe)|*.exe|すべてのファイル (*.*)|*.*"
-    if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $txtWhisper.Text = $dlg.FileName }
-})
-$grpAudio.Controls.Add($btnWhisper)
-
-$btnWhisperHelp = New-Object System.Windows.Forms.Button
-$btnWhisperHelp.Text = "?"
-$btnWhisperHelp.Font = New-Object System.Drawing.Font("Yu Gothic UI", 9, [System.Drawing.FontStyle]::Bold)
-$btnWhisperHelp.Location = New-Object System.Drawing.Point(574, 73)
-$btnWhisperHelp.Size = New-Object System.Drawing.Size(32, 25)
-$btnWhisperHelp.Add_Click({ Show-Mp4HelpDialog -Kind "whisper" })
-$grpAudio.Controls.Add($btnWhisperHelp)
-
-$lblModel = New-Object System.Windows.Forms.Label
-$lblModel.Text = "モデル(.bin):"
-$lblModel.Location = New-Object System.Drawing.Point(12, 105)
-$lblModel.Size = New-Object System.Drawing.Size(105, 20)
-$grpAudio.Controls.Add($lblModel)
-
-$txtModel = New-Object System.Windows.Forms.TextBox
-$txtModel.Location = New-Object System.Drawing.Point(120, 102)
-$txtModel.Size = New-Object System.Drawing.Size(362, 22)
-$modelSaved = [string](Get-CfgValue -Cfg $cfg -Name "WhisperModelPath" -Default "")
-if (-not $modelSaved) { $modelSaved = [Mp4AudioTools]::FindWhisperModel("", $scriptDir) }
-$txtModel.Text = $modelSaved
-$grpAudio.Controls.Add($txtModel)
-
-$btnModel = New-Object System.Windows.Forms.Button
-$btnModel.Text = "参照..."
-$btnModel.Location = New-Object System.Drawing.Point(488, 100)
-$btnModel.Size = New-Object System.Drawing.Size(80, 25)
-$btnModel.Add_Click({
-    $dlg = New-Object System.Windows.Forms.OpenFileDialog
-    $dlg.Title = "whisper のモデルファイル (.bin) を選択してください"
-    $dlg.Filter = "whisper モデル (*.bin)|*.bin|すべてのファイル (*.*)|*.*"
-    if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $txtModel.Text = $dlg.FileName }
-})
-$grpAudio.Controls.Add($btnModel)
-
-$btnModelHelp = New-Object System.Windows.Forms.Button
-$btnModelHelp.Text = "?"
-$btnModelHelp.Font = New-Object System.Drawing.Font("Yu Gothic UI", 9, [System.Drawing.FontStyle]::Bold)
-$btnModelHelp.Location = New-Object System.Drawing.Point(574, 100)
-$btnModelHelp.Size = New-Object System.Drawing.Size(32, 25)
-$btnModelHelp.Add_Click({ Show-Mp4HelpDialog -Kind "whisper" })
-$grpAudio.Controls.Add($btnModelHelp)
-
-$lblLang = New-Object System.Windows.Forms.Label
-$lblLang.Text = "言語:"
-$lblLang.Location = New-Object System.Drawing.Point(12, 134)
-$lblLang.Size = New-Object System.Drawing.Size(40, 20)
-$grpAudio.Controls.Add($lblLang)
-
-$cmbLang = New-Object System.Windows.Forms.ComboBox
-$cmbLang.DropDownStyle = "DropDownList"
-$cmbLang.Location = New-Object System.Drawing.Point(55, 131)
-$cmbLang.Size = New-Object System.Drawing.Size(70, 22)
-[void]$cmbLang.Items.Add("ja")
-[void]$cmbLang.Items.Add("auto")
-[void]$cmbLang.Items.Add("en")
-$langSaved = [string](Get-CfgValue -Cfg $cfg -Name "WhisperLanguage" -Default "ja")
-$cmbLang.SelectedIndex = 0
-if ($cmbLang.Items.Contains($langSaved)) { $cmbLang.SelectedItem = $langSaved }
-$grpAudio.Controls.Add($cmbLang)
-
-$lblThreads = New-Object System.Windows.Forms.Label
-$lblThreads.Text = "スレッド数 (0=自動):"
-$lblThreads.Location = New-Object System.Drawing.Point(140, 134)
-$lblThreads.Size = New-Object System.Drawing.Size(125, 20)
-$grpAudio.Controls.Add($lblThreads)
-
-$txtThreads = New-Object System.Windows.Forms.TextBox
-$txtThreads.Location = New-Object System.Drawing.Point(268, 131)
-$txtThreads.Size = New-Object System.Drawing.Size(45, 22)
-$txtThreads.Text = [string](Get-CfgValue -Cfg $cfg -Name "WhisperThreads" -Default "0")
-$grpAudio.Controls.Add($txtThreads)
-
-$lblAudioNote = New-Object System.Windows.Forms.Label
-$lblAudioNote.Text = "whisper.cpp は同じフォルダか models に置くと自動検出します。"
-$lblAudioNote.Location = New-Object System.Drawing.Point(322, 134)
-$lblAudioNote.Size = New-Object System.Drawing.Size(295, 20)
-$grpAudio.Controls.Add($lblAudioNote)
-
-
 $progressBar = New-Object System.Windows.Forms.ProgressBar
-$progressBar.Location = New-Object System.Drawing.Point(15, 610)
+$progressBar.Location = New-Object System.Drawing.Point(15, 440)
 $progressBar.Size = New-Object System.Drawing.Size(623, 20)
 $progressBar.Minimum = 0
 $progressBar.Maximum = 100
@@ -2752,23 +2064,29 @@ $lblStatus = New-Object System.Windows.Forms.Label
 $lblStatus.Text = "待機中"
 if ($script:ConfigLoadWarning) { $lblStatus.Text = $script:ConfigLoadWarning }
 elseif (-not $txtFf.Text) { $lblStatus.Text = "ffmpeg.exe が見つかりません。場所を指定してください。" }
-$lblStatus.Location = New-Object System.Drawing.Point(15, 636)
+$lblStatus.Location = New-Object System.Drawing.Point(15, 466)
 $lblStatus.Size = New-Object System.Drawing.Size(623, 36)
 $form.Controls.Add($lblStatus)
 
 $btnRun = New-Object System.Windows.Forms.Button
 $btnRun.Text = "フレーム抽出を実行"
-$btnRun.Location = New-Object System.Drawing.Point(150, 680)
+$btnRun.Location = New-Object System.Drawing.Point(150, 510)
 $btnRun.Size = New-Object System.Drawing.Size(180, 36)
 $form.Controls.Add($btnRun)
 
 $btnCancel = New-Object System.Windows.Forms.Button
 $btnCancel.Text = "キャンセル"
-$btnCancel.Location = New-Object System.Drawing.Point(350, 680)
+$btnCancel.Location = New-Object System.Drawing.Point(350, 510)
 $btnCancel.Size = New-Object System.Drawing.Size(140, 36)
 $btnCancel.Enabled = $false
 $form.Controls.Add($btnCancel)
 
+
+$lblSplitNote = New-Object System.Windows.Forms.Label
+$lblSplitNote.Text = "※ 音声の文字起こしは別ツール「mp4_transcriber.ps1」をご利用ください。"
+$lblSplitNote.Location = New-Object System.Drawing.Point(15, 556)
+$lblSplitNote.Size = New-Object System.Drawing.Size(623, 20)
+$form.Controls.Add($lblSplitNote)
 
 $script:Job = $null
 $timer = New-Object System.Windows.Forms.Timer
@@ -2874,27 +2192,6 @@ $btnRun.Add_Click({
         return
     }
 
-    $threadsText = $txtThreads.Text.Trim()
-    $threadsVal = 0
-    if (-not [int]::TryParse($threadsText, [ref]$threadsVal) -or $threadsVal -lt 0) {
-        [System.Windows.Forms.MessageBox]::Show("スレッド数は 0 以上の整数で入力してください（0 = 自動）。" + $nl + "入力値: $threadsText", "エラー") | Out-Null
-        return
-    }
-    $whisperText = $txtWhisper.Text.Trim().Trim('"')
-    $modelText = $txtModel.Text.Trim().Trim('"')
-    if ($chkTranscribe.Checked) {
-        $whisperFound = [Mp4AudioTools]::FindWhisperCli($whisperText, $scriptDir)
-        if (-not $whisperFound) {
-            [System.Windows.Forms.MessageBox]::Show("whisper-cli.exe が見つかりません。" + $nl + "whisper.cpp の whisper-cli.exe を、このスクリプトと同じフォルダに置くか、「whisper-cli.exe」欄で場所を指定してください。" + $nl + "（ローカル文字起こしはクラウド通信を一切行いません）", "エラー") | Out-Null
-            return
-        }
-        $modelFound = [Mp4AudioTools]::FindWhisperModel($modelText, $scriptDir)
-        if (-not $modelFound) {
-            [System.Windows.Forms.MessageBox]::Show("whisper のモデルファイル (.bin) が見つかりません。" + $nl + "ggml-*.bin をこのスクリプトと同じフォルダか models フォルダに置くか、「モデル(.bin)」欄で場所を指定してください。", "エラー") | Out-Null
-            return
-        }
-    }
-
     $ffText = $txtFf.Text.Trim().Trim('"')
     $ffFound = [FastMp4FrameExtractor]::FindFfmpeg($ffText, $scriptDir)
     if (-not $ffFound) {
@@ -2903,7 +2200,7 @@ $btnRun.Add_Click({
     }
 
     try {
-        Save-Config -InputPath $src -OutDir $out -IncludeSubfolders $chkSub.Checked -Interval $intervalText -IntervalUnit ([string]$cmbUnit.SelectedItem) -Threshold $thresholdText -CompareMode ([string]$cmbCompare.SelectedItem) -ExtractMode ([string]$cmbExtract.SelectedItem) -ImageFormat ([string]$cmbFormat.SelectedItem) -JpegQuality $qualityText -FfmpegPath $ffText -PdfOutputMode ([string]$cmbPdfMode.SelectedItem) -PdfPaperSize ([string]$cmbPaper.SelectedItem) -PdfOrientation ([string]$cmbOrient.SelectedItem) -PdfCols $colsText -PdfRows $rowsText -PdfMaxPages $maxPagesText -PdfMaxSizeMB $maxMBText -MaxWidthPx $maxWText -ExportAudio $chkAudio.Checked -AudioFormat ([string]$cmbAudioFmt.SelectedItem) -Transcribe $chkTranscribe.Checked -WhisperCliPath $whisperText -WhisperModelPath $modelText -WhisperLanguage ([string]$cmbLang.SelectedItem) -WhisperThreads $threadsText -SaveSrt $chkSaveSrt.Checked
+        Save-Config -InputPath $src -OutDir $out -IncludeSubfolders $chkSub.Checked -Interval $intervalText -IntervalUnit ([string]$cmbUnit.SelectedItem) -Threshold $thresholdText -CompareMode ([string]$cmbCompare.SelectedItem) -ExtractMode ([string]$cmbExtract.SelectedItem) -ImageFormat ([string]$cmbFormat.SelectedItem) -JpegQuality $qualityText -FfmpegPath $ffText -PdfOutputMode ([string]$cmbPdfMode.SelectedItem) -PdfPaperSize ([string]$cmbPaper.SelectedItem) -PdfOrientation ([string]$cmbOrient.SelectedItem) -PdfCols $colsText -PdfRows $rowsText -PdfMaxPages $maxPagesText -PdfMaxSizeMB $maxMBText -MaxWidthPx $maxWText
     } catch {
         $lblStatus.Text = "設定ファイルを保存できませんでした: $($_.Exception.Message)"
     }
@@ -2924,16 +2221,7 @@ $btnRun.Add_Click({
     $pdfOpt.MaxSizeMB = [double]$maxMBVal
     $pdfOpt.MaxWidthPx = [int]$maxWVal
     $pdfOpt.JpegQuality = [int]$qualityVal
-    $audioOpt = New-Object Mp4AudioOptions
-    $audioOpt.ExportAudio = [bool]$chkAudio.Checked
-    $audioOpt.AudioFormat = [string]$cmbAudioFmt.SelectedItem
-    $audioOpt.Transcribe = [bool]$chkTranscribe.Checked
-    $audioOpt.WhisperCliPath = $whisperText
-    $audioOpt.WhisperModelPath = $modelText
-    $audioOpt.Language = [string]$cmbLang.SelectedItem
-    $audioOpt.Threads = [int]$threadsVal
-    $audioOpt.SaveSrt = [bool]$chkSaveSrt.Checked
-    $job.Start($src, $out, [double]$intervalVal, [string]$cmbUnit.SelectedItem, [double]$thresholdVal, [string]$cmbCompare.SelectedItem, [string]$cmbExtract.SelectedItem, [string]$cmbFormat.SelectedItem, [int]$qualityVal, $ffText, [bool]$chkSub.Checked, $scriptDir, $pdfOpt, $audioOpt)
+    $job.Start($src, $out, [double]$intervalVal, [string]$cmbUnit.SelectedItem, [double]$thresholdVal, [string]$cmbCompare.SelectedItem, [string]$cmbExtract.SelectedItem, [string]$cmbFormat.SelectedItem, [int]$qualityVal, $ffText, [bool]$chkSub.Checked, $scriptDir, $pdfOpt)
     $timer.Start()
 })
 
