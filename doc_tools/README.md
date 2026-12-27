@@ -12,3 +12,24 @@ Windows 標準の PowerShell 5.1 と C# 5.0（.NET Framework）で動作する G
 
 ## 配布 ZIP
 - `../doc_tools_utf8.zip`: 上記 6 本を UTF-8（BOM 付き）`.ps1.txt` としてまとめたアーカイブです。
+
+## 外部ツールの入手先（whisper.cpp / ffmpeg / mermaid-cli）
+
+GUI の各「?」ボタンからも、以下の公式リンクをそのままブラウザで開けます。
+
+### 1. whisper.cpp と日本語音声モデル（`mp4_frame_extractor.ps1`・完全オフライン文字起こし）
+- **whisper.cpp Windows x64 本体（ZIP）**: https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip
+- **whisper.cpp リリース一覧**: https://github.com/ggml-org/whisper.cpp/releases/tag/b5907
+- **公式モデル一覧（Hugging Face）**: https://huggingface.co/ggerganov/whisper.cpp/tree/main
+  - おすすめモデル: `ggml-large-v3-turbo-q5_0.bin`（約574MB・精度と速度のバランス良）または `ggml-small.bin`（約488MB・軽量）
+  - 解凍した `whisper-cli.exe`（同梱 `.dll` ごと）と `.bin` モデルを同じフォルダに置くか、GUI の「参照...」で指定してください。
+
+### 2. ffmpeg（`mp4_frame_extractor.ps1`）
+- **Windows ビルド公式**: https://www.gyan.dev/ffmpeg/builds/
+- PowerShell からの導入例: `winget install Gyan.FFmpeg`（または `ffmpeg.exe` をスクリプトと同じフォルダに配置）
+
+### 3. Mermaid 図ツール（`md_to_pdf_gui.ps1`・任意）
+- Mermaid 図（```` ```mermaid ````）を使わない場合は導入不要（空欄のまま）です。
+- **Node.js 公式**: https://nodejs.org/
+- **@mermaid-js/mermaid-cli 公式**: https://github.com/mermaid-js/mermaid-cli
+- 導入コマンド: `npm install -g @mermaid-js/mermaid-cli`（導入後は `%APPDATA%\npm\mmdc.cmd` が自動検出されます）

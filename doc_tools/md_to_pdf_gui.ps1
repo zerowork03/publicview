@@ -3137,6 +3137,148 @@ function Invoke-MdToPdfConvert {
     }
 }
 
+# リンク付きヘルプ画面の共通部品
+function New-HelpLinkLabel {
+    param(
+        [string]$Text,
+        [string]$Url,
+        [int]$X,
+        [int]$Y,
+        [int]$Width
+    )
+    $lnk = New-Object System.Windows.Forms.LinkLabel
+    $lnk.Text = $Text
+    $lnk.Tag = $Url
+    $lnk.Location = New-Object System.Drawing.Point($X, $Y)
+    $lnk.Size = New-Object System.Drawing.Size($Width, 20)
+    $lnk.AutoEllipsis = $true
+    $lnk.LinkArea = New-Object System.Windows.Forms.LinkArea(0, $Text.Length)
+    $lnk.Add_LinkClicked({
+        param($sender, $e)
+        $url = [string]$sender.Tag
+        if ([string]::IsNullOrWhiteSpace($url)) { return }
+        try {
+            Start-Process $url
+        } catch {
+            [System.Windows.Forms.MessageBox]::Show(('リンクを開けませんでした。' + [Environment]::NewLine + $url + [Environment]::NewLine + $_.Exception.Message), 'リンク') | Out-Null
+        }
+    })
+    return $lnk
+}
+
+function New-HelpTextLabel {
+    param(
+        [string]$Text,
+        [int]$X,
+        [int]$Y,
+        [int]$Width,
+        [int]$Height
+    )
+    $l = New-Object System.Windows.Forms.Label
+    $l.Text = $Text
+    $l.Location = New-Object System.Drawing.Point($X, $Y)
+    $l.Size = New-Object System.Drawing.Size($Width, $Height)
+    return $l
+}
+
+# Mermaid 図ツール (mmdc) のヘルプ画面を組み立てて返す（表示はしない。自動検証用）
+function New-MmdcHelpDialog {
+    [CmdletBinding()]
+    param()
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = 'Mermaid 図ツール (mmdc) について'
+    $dlg.Font = New-Object System.Drawing.Font('Yu Gothic UI', 9)
+    $dlg.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::None
+    $dlg.FormBorderStyle = 'FixedDialog'
+    $dlg.MaximizeBox = $false
+    $dlg.MinimizeBox = $false
+    $dlg.ShowInTaskbar = $false
+    $dlg.StartPosition = 'CenterParent'
+
+    $intro = New-HelpTextLabel -Text ('mmdc は、Markdown の中に ```mermaid で書かれた図を画像に変換するための任意ツールです。' + [Environment]::NewLine + '正式な名前は @mermaid-js/mermaid-cli で、インストールすると mmdc.cmd というコマンドが入ります。') -X 16 -Y 14 -Width 608 -Height 40
+    $dlg.Controls.Add($intro)
+
+    $noNeed = New-HelpTextLabel -Text 'Mermaid 図（```mermaid）を使わない場合は空欄のままで問題ありません。' -X 16 -Y 60 -Width 608 -Height 22
+    $noNeed.Font = New-Object System.Drawing.Font('Yu Gothic UI', 9, [System.Drawing.FontStyle]::Bold)
+    $dlg.Controls.Add($noNeed)
+
+    $howTo = New-HelpTextLabel -Text '図を画像にしたい場合の入れ方（リンクをクリックするとブラウザーで開きます）' -X 16 -Y 92 -Width 608 -Height 20
+    $dlg.Controls.Add($howTo)
+
+    $cap1 = New-HelpTextLabel -Text '1. Node.js をインストールします。' -X 16 -Y 118 -Width 608 -Height 20
+    $dlg.Controls.Add($cap1)
+    $lnkNode = New-HelpLinkLabel -Text 'Node.js 公式ダウンロード' -Url 'https://nodejs.org/' -X 32 -Y 139 -Width 160
+    $dlg.Controls.Add($lnkNode)
+    $urlNode = New-HelpTextLabel -Text 'https://nodejs.org/' -X 200 -Y 139 -Width 420 -Height 20
+    $urlNode.ForeColor = [System.Drawing.Color]::DimGray
+    $dlg.Controls.Add($urlNode)
+
+    $cap2 = New-HelpTextLabel -Text '2. コマンドプロンプトで次を実行します。' -X 16 -Y 166 -Width 608 -Height 20
+    $dlg.Controls.Add($cap2)
+    $txtCmd = New-Object System.Windows.Forms.TextBox
+    $txtCmd.Text = 'npm install -g @mermaid-js/mermaid-cli'
+    $txtCmd.ReadOnly = $true
+    $txtCmd.Location = New-Object System.Drawing.Point(32, 188)
+    $txtCmd.Size = New-Object System.Drawing.Size(400, 24)
+    $dlg.Controls.Add($txtCmd)
+    $lnkCli = New-HelpLinkLabel -Text '@mermaid-js/mermaid-cli 公式（GitHub）' -Url 'https://github.com/mermaid-js/mermaid-cli' -X 32 -Y 218 -Width 280
+    $dlg.Controls.Add($lnkCli)
+    $urlCli = New-HelpTextLabel -Text 'https://github.com/mermaid-js/mermaid-cli' -X 320 -Y 218 -Width 304 -Height 20
+    $urlCli.ForeColor = [System.Drawing.Color]::DimGray
+    $dlg.Controls.Add($urlCli)
+
+    $cap3 = New-HelpTextLabel -Text ('3. 導入後は %APPDATA%\npm\mmdc.cmd が自動検出されます。' + [Environment]::NewLine + '    自動検出されないときだけ、「参照...」で mmdc.cmd を選んでください。') -X 16 -Y 246 -Width 608 -Height 40
+    $dlg.Controls.Add($cap3)
+
+    $btnCopy = New-Object System.Windows.Forms.Button
+    $btnCopy.Text = 'URLをコピー'
+    $btnCopy.Location = New-Object System.Drawing.Point(392, 298)
+    $btnCopy.Size = New-Object System.Drawing.Size(112, 30)
+    $btnCopy.Tag = (@(
+        'Node.js 公式ダウンロード: https://nodejs.org/',
+        '@mermaid-js/mermaid-cli 公式（GitHub）: https://github.com/mermaid-js/mermaid-cli',
+        'インストール: npm install -g @mermaid-js/mermaid-cli'
+    ) -join [Environment]::NewLine)
+    $btnCopy.Add_Click({
+        param($sender, $e)
+        try {
+            [System.Windows.Forms.Clipboard]::SetText([string]$sender.Tag)
+        } catch {
+            [System.Windows.Forms.MessageBox]::Show(('コピーできませんでした。' + [Environment]::NewLine + $_.Exception.Message), 'URLをコピー') | Out-Null
+        }
+    })
+    $dlg.Controls.Add($btnCopy)
+
+    $btnClose = New-Object System.Windows.Forms.Button
+    $btnClose.Text = '閉じる'
+    $btnClose.Location = New-Object System.Drawing.Point(512, 298)
+    $btnClose.Size = New-Object System.Drawing.Size(112, 30)
+    $btnClose.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $dlg.Controls.Add($btnClose)
+    $dlg.AcceptButton = $btnClose
+    $dlg.CancelButton = $btnClose
+
+    $dlg.ClientSize = New-Object System.Drawing.Size(640, 342)
+    return $dlg
+}
+
+function Show-MmdcHelpDialog {
+    [CmdletBinding()]
+    param()
+    $dlg = $null
+    try {
+        $dlg = New-MmdcHelpDialog
+        [void]$dlg.ShowDialog()
+    } catch {
+        [System.Windows.Forms.MessageBox]::Show(('ヘルプ画面を表示できませんでした。' + [Environment]::NewLine + $_.Exception.Message), 'ヘルプ') | Out-Null
+    } finally {
+        if ($null -ne $dlg) { $dlg.Dispose() }
+    }
+}
+
 # ==============================================================================
 # WinForms GUI
 # ==============================================================================
@@ -3930,7 +4072,7 @@ PDF 化時にフォルダ構成そのままの多階層しおりを作ります�
 
     $btnMmdcHelp.Add_Click({
         if (-not $SuppressDialogs) {
-            [System.Windows.Forms.MessageBox]::Show($mmdcHelpText, 'Mermaid 図ツール (mmdc) について', 'OK', 'Information') | Out-Null
+            Show-MmdcHelpDialog
         }
     })
 

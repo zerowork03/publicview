@@ -2130,6 +2130,131 @@ function ConvertTo-DoubleSafe {
     return $false
 }
 
+# --- 入手先ヘルプ（クリックできるリンク付きダイアログ） ---
+function New-Mp4HelpDialog {
+    param(
+        [ValidateSet("whisper", "ffmpeg")]
+        [string]$Kind = "whisper"
+    )
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Font = New-Object System.Drawing.Font("Yu Gothic UI", 9)
+    $dlg.FormBorderStyle = "FixedDialog"
+    $dlg.MaximizeBox = $false
+    $dlg.MinimizeBox = $false
+    $dlg.ShowInTaskbar = $false
+    $dlg.StartPosition = "CenterParent"
+    $dlg.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::None
+
+    $intro = New-Object System.Windows.Forms.Label
+    $intro.Location = New-Object System.Drawing.Point(16, 14)
+    $intro.Size = New-Object System.Drawing.Size(608, 40)
+    $dlg.Controls.Add($intro)
+
+    if ($Kind -eq "ffmpeg") {
+        $dlg.Text = "ffmpeg.exe の入手先"
+        $intro.Text = "動画の読み込みには ffmpeg.exe が必要です。次のリンクから入手できます（リンクをクリックするとブラウザーで開きます）。"
+        $links = @(
+            @{ Text = "ffmpeg Windows ビルド（gyan.dev）"; Url = "https://www.gyan.dev/ffmpeg/builds/" }
+        )
+        $noteText = "winget を使う場合は、PowerShell かコマンドプロンプトで次を実行します。" + [Environment]::NewLine + "    winget install Gyan.FFmpeg" + [Environment]::NewLine + [Environment]::NewLine + "ffmpeg.exe は、このスクリプトと同じフォルダ（またはその中の ffmpeg / bin フォルダ）に置くと自動で見つかります。「ffmpeg.exe」欄の「選択...」で場所を指定することもできます。"
+        $noteHeight = 110
+    } else {
+        $dlg.Text = "whisper.cpp とモデルの入手先"
+        $intro.Text = "ローカル文字起こしには、whisper.cpp 本体（whisper-cli.exe）と音声モデル（.bin）が 1 つ必要です。次のリンクから入手できます（リンクをクリックするとブラウザーで開きます）。"
+        $links = @(
+            @{ Text = "whisper.cpp 本体（Windows x64 ZIP）"; Url = "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip" },
+            @{ Text = "whisper.cpp リリースページ"; Url = "https://github.com/ggml-org/whisper.cpp/releases/tag/b5907" },
+            @{ Text = "日本語音声モデル一覧（Hugging Face）"; Url = "https://huggingface.co/ggerganov/whisper.cpp/tree/main" }
+        )
+        $noteText = "ggml-large-v3-turbo-q5_0.bin（約574MB・精度と速度のバランス良）または ggml-small.bin（約488MB・軽量）を 1 つダウンロードし、解凍した whisper-cli.exe（同梱 .dll ごと）と同じフォルダに置くか「参照...」で指定すると完全オフラインで文字起こしできます。"
+        $noteHeight = 76
+    }
+
+    $y = 60
+    $urlLines = New-Object System.Collections.Generic.List[string]
+    foreach ($item in $links) {
+        $cap = New-Object System.Windows.Forms.Label
+        $cap.Text = [string]$item.Text
+        $cap.Location = New-Object System.Drawing.Point(16, $y)
+        $cap.Size = New-Object System.Drawing.Size(608, 20)
+        $dlg.Controls.Add($cap)
+
+        $lnk = New-Object System.Windows.Forms.LinkLabel
+        $lnk.Text = [string]$item.Url
+        $lnk.Tag = [string]$item.Url
+        $lnk.Location = New-Object System.Drawing.Point(32, ($y + 21))
+        $lnk.Size = New-Object System.Drawing.Size(592, 20)
+        $lnk.AutoEllipsis = $true
+        $lnk.LinkArea = New-Object System.Windows.Forms.LinkArea(0, ([string]$item.Url).Length)
+        $lnk.Add_LinkClicked({
+            param($sender, $e)
+            $url = [string]$sender.Tag
+            if ([string]::IsNullOrWhiteSpace($url)) { return }
+            try {
+                Start-Process $url
+            } catch {
+                [System.Windows.Forms.MessageBox]::Show("リンクを開けませんでした。" + [Environment]::NewLine + $url + [Environment]::NewLine + $_.Exception.Message, "リンク") | Out-Null
+            }
+        })
+        $dlg.Controls.Add($lnk)
+        $urlLines.Add(([string]$item.Text + ": " + [string]$item.Url))
+        $y += 48
+    }
+
+    $note = New-Object System.Windows.Forms.Label
+    $note.Text = $noteText
+    $note.Location = New-Object System.Drawing.Point(16, ($y + 4))
+    $note.Size = New-Object System.Drawing.Size(608, $noteHeight)
+    $dlg.Controls.Add($note)
+
+    $btnY = $y + 4 + $noteHeight + 12
+    $btnCopy = New-Object System.Windows.Forms.Button
+    $btnCopy.Text = "URLをコピー"
+    $btnCopy.Location = New-Object System.Drawing.Point(392, $btnY)
+    $btnCopy.Size = New-Object System.Drawing.Size(112, 30)
+    $btnCopy.Tag = ($urlLines -join [Environment]::NewLine)
+    $btnCopy.Add_Click({
+        param($sender, $e)
+        try {
+            [System.Windows.Forms.Clipboard]::SetText([string]$sender.Tag)
+        } catch {
+            [System.Windows.Forms.MessageBox]::Show("コピーできませんでした。" + [Environment]::NewLine + $_.Exception.Message, "URLをコピー") | Out-Null
+        }
+    })
+    $dlg.Controls.Add($btnCopy)
+
+    $btnClose = New-Object System.Windows.Forms.Button
+    $btnClose.Text = "閉じる"
+    $btnClose.Location = New-Object System.Drawing.Point(512, $btnY)
+    $btnClose.Size = New-Object System.Drawing.Size(112, 30)
+    $btnClose.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $dlg.Controls.Add($btnClose)
+    $dlg.AcceptButton = $btnClose
+    $dlg.CancelButton = $btnClose
+
+    $dlg.ClientSize = New-Object System.Drawing.Size(640, ($btnY + 30 + 14))
+    return $dlg
+}
+
+function Show-Mp4HelpDialog {
+    param(
+        [ValidateSet("whisper", "ffmpeg")]
+        [string]$Kind = "whisper"
+    )
+    $dlg = $null
+    try {
+        $dlg = New-Mp4HelpDialog -Kind $Kind
+        [void]$dlg.ShowDialog()
+    } catch {
+        [System.Windows.Forms.MessageBox]::Show("ヘルプ画面を表示できませんでした。" + [Environment]::NewLine + $_.Exception.Message, "ヘルプ") | Out-Null
+    } finally {
+        if ($null -ne $dlg) { $dlg.Dispose() }
+    }
+}
+
 if ($NoGui) { return }
 
 # --- 前回設定の読み込み ---
@@ -2316,7 +2441,7 @@ $form.Controls.Add($lblFf)
 
 $txtFf = New-Object System.Windows.Forms.TextBox
 $txtFf.Location = New-Object System.Drawing.Point(150, 245)
-$txtFf.Size = New-Object System.Drawing.Size(390, 22)
+$txtFf.Size = New-Object System.Drawing.Size(352, 22)
 $ffSaved = [string](Get-CfgValue -Cfg $cfg -Name "FfmpegPath" -Default "")
 if (-not $ffSaved) {
     try { $ffSaved = [FastMp4FrameExtractor]::FindFfmpeg("", $scriptDir) } catch { $ffSaved = "" }
@@ -2326,8 +2451,8 @@ $form.Controls.Add($txtFf)
 
 $btnFf = New-Object System.Windows.Forms.Button
 $btnFf.Text = "選択..."
-$btnFf.Location = New-Object System.Drawing.Point(550, 243)
-$btnFf.Size = New-Object System.Drawing.Size(88, 25)
+$btnFf.Location = New-Object System.Drawing.Point(508, 243)
+$btnFf.Size = New-Object System.Drawing.Size(80, 25)
 $btnFf.Add_Click({
     $dlg = New-Object System.Windows.Forms.OpenFileDialog
     $dlg.Title = "ffmpeg.exe を選択してください"
@@ -2335,6 +2460,14 @@ $btnFf.Add_Click({
     if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $txtFf.Text = $dlg.FileName }
 })
 $form.Controls.Add($btnFf)
+
+$btnFfHelp = New-Object System.Windows.Forms.Button
+$btnFfHelp.Text = "?"
+$btnFfHelp.Font = New-Object System.Drawing.Font("Yu Gothic UI", 9, [System.Drawing.FontStyle]::Bold)
+$btnFfHelp.Location = New-Object System.Drawing.Point(594, 243)
+$btnFfHelp.Size = New-Object System.Drawing.Size(32, 25)
+$btnFfHelp.Add_Click({ Show-Mp4HelpDialog -Kind "ffmpeg" })
+$form.Controls.Add($btnFfHelp)
 
 # --- PDF出力設定（NotebookLM向け・しおり付き） ---
 $grpPdf = New-Object System.Windows.Forms.GroupBox
@@ -2511,7 +2644,7 @@ $grpAudio.Controls.Add($lblWhisper)
 
 $txtWhisper = New-Object System.Windows.Forms.TextBox
 $txtWhisper.Location = New-Object System.Drawing.Point(120, 75)
-$txtWhisper.Size = New-Object System.Drawing.Size(400, 22)
+$txtWhisper.Size = New-Object System.Drawing.Size(362, 22)
 $whisperSaved = [string](Get-CfgValue -Cfg $cfg -Name "WhisperCliPath" -Default "")
 if (-not $whisperSaved) { $whisperSaved = [Mp4AudioTools]::FindWhisperCli("", $scriptDir) }
 $txtWhisper.Text = $whisperSaved
@@ -2519,7 +2652,7 @@ $grpAudio.Controls.Add($txtWhisper)
 
 $btnWhisper = New-Object System.Windows.Forms.Button
 $btnWhisper.Text = "参照..."
-$btnWhisper.Location = New-Object System.Drawing.Point(528, 73)
+$btnWhisper.Location = New-Object System.Drawing.Point(488, 73)
 $btnWhisper.Size = New-Object System.Drawing.Size(80, 25)
 $btnWhisper.Add_Click({
     $dlg = New-Object System.Windows.Forms.OpenFileDialog
@@ -2529,6 +2662,14 @@ $btnWhisper.Add_Click({
 })
 $grpAudio.Controls.Add($btnWhisper)
 
+$btnWhisperHelp = New-Object System.Windows.Forms.Button
+$btnWhisperHelp.Text = "?"
+$btnWhisperHelp.Font = New-Object System.Drawing.Font("Yu Gothic UI", 9, [System.Drawing.FontStyle]::Bold)
+$btnWhisperHelp.Location = New-Object System.Drawing.Point(574, 73)
+$btnWhisperHelp.Size = New-Object System.Drawing.Size(32, 25)
+$btnWhisperHelp.Add_Click({ Show-Mp4HelpDialog -Kind "whisper" })
+$grpAudio.Controls.Add($btnWhisperHelp)
+
 $lblModel = New-Object System.Windows.Forms.Label
 $lblModel.Text = "モデル(.bin):"
 $lblModel.Location = New-Object System.Drawing.Point(12, 105)
@@ -2537,7 +2678,7 @@ $grpAudio.Controls.Add($lblModel)
 
 $txtModel = New-Object System.Windows.Forms.TextBox
 $txtModel.Location = New-Object System.Drawing.Point(120, 102)
-$txtModel.Size = New-Object System.Drawing.Size(400, 22)
+$txtModel.Size = New-Object System.Drawing.Size(362, 22)
 $modelSaved = [string](Get-CfgValue -Cfg $cfg -Name "WhisperModelPath" -Default "")
 if (-not $modelSaved) { $modelSaved = [Mp4AudioTools]::FindWhisperModel("", $scriptDir) }
 $txtModel.Text = $modelSaved
@@ -2545,7 +2686,7 @@ $grpAudio.Controls.Add($txtModel)
 
 $btnModel = New-Object System.Windows.Forms.Button
 $btnModel.Text = "参照..."
-$btnModel.Location = New-Object System.Drawing.Point(528, 100)
+$btnModel.Location = New-Object System.Drawing.Point(488, 100)
 $btnModel.Size = New-Object System.Drawing.Size(80, 25)
 $btnModel.Add_Click({
     $dlg = New-Object System.Windows.Forms.OpenFileDialog
@@ -2554,6 +2695,14 @@ $btnModel.Add_Click({
     if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $txtModel.Text = $dlg.FileName }
 })
 $grpAudio.Controls.Add($btnModel)
+
+$btnModelHelp = New-Object System.Windows.Forms.Button
+$btnModelHelp.Text = "?"
+$btnModelHelp.Font = New-Object System.Drawing.Font("Yu Gothic UI", 9, [System.Drawing.FontStyle]::Bold)
+$btnModelHelp.Location = New-Object System.Drawing.Point(574, 100)
+$btnModelHelp.Size = New-Object System.Drawing.Size(32, 25)
+$btnModelHelp.Add_Click({ Show-Mp4HelpDialog -Kind "whisper" })
+$grpAudio.Controls.Add($btnModelHelp)
 
 $lblLang = New-Object System.Windows.Forms.Label
 $lblLang.Text = "言語:"
