@@ -2501,6 +2501,676 @@ $fastRefAsms = [System.AppDomain]::CurrentDomain.GetAssemblies() |
     Select-Object -ExpandProperty Location -Unique
 Add-Type -TypeDefinition $fastXlsxCs -Language CSharp -ReferencedAssemblies $fastRefAsms
 
+# ===== 軽量txt出力（デザイン・条件付き書式を除外し、値・数式・取り消し線のみ） =====
+$v10LightTxtCs = @"
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.IO.Compression;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Xml;
+
+// excel_to_csv_v10 の軽量txt出力用（値・数式・取り消し線のみ）
+public class V10LightCell {
+    public int Row;
+    public int Col;
+    public string Address = "";
+    public string Value = "";
+    public string Formula = "";
+    public string Strike = "";
+}
+
+public class V10LightSheet {
+    public string Name = "";
+    public bool Hidden;
+    public List<V10LightCell> Cells = new List<V10LightCell>();
+}
+
+public class V10LightBook {
+    public List<V10LightSheet> Sheets = new List<V10LightSheet>();
+    public int HiddenSkipped;
+}
+
+public static class V10LightEngine {
+    private class SstItem {
+        public string Text = "";
+        public List<int> RunStrikes; // 0 = 継承, 1 = あり, 2 = なし
+        public List<int> RunLengths;
+    }
+    private class XfInfo {
+        public int FontId;
+        public bool IsDate;
+    }
+    private class SharedMaster {
+        public string Formula;
+        public int Row;
+        public int Col;
+    }
+    private class RawCell {
+        public V10LightCell Cell;
+        public string SharedSi;
+        public bool SharedHasText;
+    }
+
+    private static readonly Regex RxLiteral = new Regex("\"[^\"]*\"", RegexOptions.Compiled);
+    private static readonly Regex RxBracket = new Regex("\\[[^\\]]*\\]", RegexOptions.Compiled);
+    private static readonly Regex RxEscape = new Regex("\\\\.", RegexOptions.Compiled);
+    private static readonly Regex RxDateChar = new Regex("[yYmMdDhHsS]", RegexOptions.Compiled);
+    private static readonly Regex RxNumOnly = new Regex("^[#0?,.%\\s]*$", RegexOptions.Compiled);
+
+    public static V10LightBook ReadBook(string path, bool includeHidden, bool skipHiddenRow) {
+        V10LightBook book = new V10LightBook();
+        using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        using (ZipArchive zip = new ZipArchive(fs, ZipArchiveMode.Read)) {
+            XmlDocument wb = LoadXml(zip, "xl/workbook.xml");
+            if (wb == null) throw new InvalidDataException("xl/workbook.xml が見つかりません。");
+            bool date1904 = false;
+            foreach (XmlElement e in Descendants(wb.DocumentElement, "workbookPr")) {
+                string d = e.GetAttribute("date1904");
+                if (d == "1" || d == "true") date1904 = true;
+            }
+            Dictionary<string, string> rels = ReadRels(zip);
+            List<SstItem> sst = ReadSharedStrings(zip);
+            List<bool> fontStrike;
+            List<XfInfo> xfs;
+            ReadStyles(zip, out fontStrike, out xfs);
+
+            foreach (XmlElement sh in Descendants(wb.DocumentElement, "sheet")) {
+                string name = sh.GetAttribute("name");
+                string state = sh.GetAttribute("state");
+                bool hidden = (state == "hidden" || state == "veryHidden");
+                if (hidden && !includeHidden) { book.HiddenSkipped++; continue; }
+                string rid = sh.GetAttribute("id", "http://schemas.openxmlformats.org/officeDocument/2006/relationships");
+                if (string.IsNullOrEmpty(rid)) {
+                    foreach (XmlAttribute a in sh.Attributes) {
+                        if (a.LocalName == "id") { rid = a.Value; break; }
+                    }
+                }
+                string target;
+                if (rid == null || !rels.TryGetValue(rid, out target)) continue;
+                V10LightSheet sheet = new V10LightSheet();
+                sheet.Name = name;
+                sheet.Hidden = hidden;
+                ReadSheet(zip, target, sst, fontStrike, xfs, date1904, skipHiddenRow, sheet);
+                book.Sheets.Add(sheet);
+            }
+        }
+        return book;
+    }
+
+    private static ZipArchiveEntry FindEntry(ZipArchive zip, string name) {
+        string n = name.Replace('\\', '/').TrimStart('/');
+        foreach (ZipArchiveEntry e in zip.Entries) {
+            if (string.Equals(e.FullName.Replace('\\', '/').TrimStart('/'), n, StringComparison.OrdinalIgnoreCase)) return e;
+        }
+        return null;
+    }
+
+    private static XmlReaderSettings ReaderSettings() {
+        XmlReaderSettings s = new XmlReaderSettings();
+        s.IgnoreComments = true;
+        s.IgnoreProcessingInstructions = true;
+        s.DtdProcessing = DtdProcessing.Ignore;
+        return s;
+    }
+
+    private static XmlDocument LoadXml(ZipArchive zip, string name) {
+        ZipArchiveEntry e = FindEntry(zip, name);
+        if (e == null) return null;
+        XmlDocument doc = new XmlDocument();
+        using (Stream st = e.Open())
+        using (XmlReader xr = XmlReader.Create(st, ReaderSettings())) {
+            doc.Load(xr);
+        }
+        return doc;
+    }
+
+    private static List<XmlElement> Descendants(XmlElement root, string localName) {
+        List<XmlElement> list = new List<XmlElement>();
+        if (root == null) return list;
+        foreach (XmlNode n in root.GetElementsByTagName("*")) {
+            XmlElement e = n as XmlElement;
+            if (e != null && e.LocalName == localName) list.Add(e);
+        }
+        return list;
+    }
+
+    private static string ResolveTarget(string target) {
+        string t = target.Replace('\\', '/');
+        if (t.StartsWith("/")) return t.TrimStart('/');
+        // workbook.xml.rels の基準は xl/
+        string combined = "xl/" + t;
+        List<string> parts = new List<string>();
+        foreach (string p in combined.Split('/')) {
+            if (p == "" || p == ".") continue;
+            if (p == "..") { if (parts.Count > 0) parts.RemoveAt(parts.Count - 1); continue; }
+            parts.Add(p);
+        }
+        return string.Join("/", parts.ToArray());
+    }
+
+    private static Dictionary<string, string> ReadRels(ZipArchive zip) {
+        Dictionary<string, string> map = new Dictionary<string, string>();
+        XmlDocument doc = LoadXml(zip, "xl/_rels/workbook.xml.rels");
+        if (doc == null) return map;
+        foreach (XmlElement r in Descendants(doc.DocumentElement, "Relationship")) {
+            string id = r.GetAttribute("Id");
+            string target = r.GetAttribute("Target");
+            string mode = r.GetAttribute("TargetMode");
+            if (string.IsNullOrEmpty(id) || string.IsNullOrEmpty(target)) continue;
+            if (mode == "External") continue;
+            map[id] = ResolveTarget(target);
+        }
+        return map;
+    }
+
+    private static bool IsOn(XmlReader xr) {
+        string v = xr.GetAttribute("val");
+        return !(v == "0" || v == "false" || v == "off");
+    }
+
+    private static List<SstItem> ReadSharedStrings(ZipArchive zip) {
+        List<SstItem> list = new List<SstItem>();
+        ZipArchiveEntry e = FindEntry(zip, "xl/sharedStrings.xml");
+        if (e == null) return list;
+        using (Stream st = e.Open())
+        using (XmlReader xr = XmlReader.Create(st, ReaderSettings())) {
+            SstItem cur = null;
+            bool inRun = false, inRPr = false, inRPh = false, inT = false;
+            bool runHasRPr = false;
+            bool? runStrike = null;
+            StringBuilder text = new StringBuilder();
+            StringBuilder runText = new StringBuilder();
+            while (xr.Read()) {
+                if (xr.NodeType == XmlNodeType.Element) {
+                    string ln = xr.LocalName;
+                    if (ln == "si") {
+                        cur = new SstItem();
+                        text.Length = 0;
+                        if (xr.IsEmptyElement) { list.Add(cur); cur = null; }
+                    } else if (cur != null) {
+                        if (ln == "rPh") { if (!xr.IsEmptyElement) inRPh = true; }
+                        else if (inRPh) { }
+                        else if (ln == "r") {
+                            inRun = !xr.IsEmptyElement;
+                            runStrike = null;
+                            runHasRPr = false;
+                            runText.Length = 0;
+                        } else if (ln == "rPr") { runHasRPr = true; if (!xr.IsEmptyElement) inRPr = true; }
+                        else if (inRPr && ln == "strike") { runStrike = IsOn(xr); }
+                        else if (ln == "t") { if (!xr.IsEmptyElement) inT = true; }
+                    }
+                } else if (xr.NodeType == XmlNodeType.Text || xr.NodeType == XmlNodeType.CDATA || xr.NodeType == XmlNodeType.SignificantWhitespace || xr.NodeType == XmlNodeType.Whitespace) {
+                    if (cur != null && inT && !inRPh) {
+                        text.Append(xr.Value);
+                        if (inRun) runText.Append(xr.Value);
+                    }
+                } else if (xr.NodeType == XmlNodeType.EndElement) {
+                    string ln = xr.LocalName;
+                    if (ln == "t") inT = false;
+                    else if (ln == "rPh") inRPh = false;
+                    else if (ln == "rPr") inRPr = false;
+                    else if (ln == "r" && cur != null) {
+                        if (cur.RunStrikes == null) { cur.RunStrikes = new List<int>(); cur.RunLengths = new List<int>(); }
+                        if (runText.Length > 0) { cur.RunStrikes.Add(RunCode(runHasRPr, runStrike)); cur.RunLengths.Add(runText.Length); }
+                        inRun = false;
+                    } else if (ln == "si" && cur != null) {
+                        cur.Text = text.ToString();
+                        list.Add(cur);
+                        cur = null;
+                    }
+                }
+            }
+        }
+        return list;
+    }
+
+    private static bool IsDateFmt(int id, string code) {
+        if ((id >= 14 && id <= 22) || (id >= 27 && id <= 36) || (id >= 45 && id <= 47) || (id >= 50 && id <= 58)) return true;
+        if (string.IsNullOrEmpty(code) || code == "General" || code == "@") return false;
+        string clean = RxLiteral.Replace(code, "");
+        clean = RxBracket.Replace(clean, "");
+        clean = RxEscape.Replace(clean, "");
+        int semi = clean.IndexOf(';');
+        if (semi >= 0) clean = clean.Substring(0, semi);
+        return RxDateChar.IsMatch(clean) && !RxNumOnly.IsMatch(clean);
+    }
+
+    private static void ReadStyles(ZipArchive zip, out List<bool> fontStrike, out List<XfInfo> xfs) {
+        fontStrike = new List<bool>();
+        xfs = new List<XfInfo>();
+        ZipArchiveEntry e = FindEntry(zip, "xl/styles.xml");
+        if (e == null) return;
+        Dictionary<int, string> custom = new Dictionary<int, string>();
+        using (Stream st = e.Open())
+        using (XmlReader xr = XmlReader.Create(st, ReaderSettings())) {
+            string section = "";
+            bool inFont = false;
+            bool curFontStrike = false;
+            while (xr.Read()) {
+                if (xr.NodeType == XmlNodeType.Element) {
+                    string ln = xr.LocalName;
+                    if (ln == "numFmts" || ln == "fonts" || ln == "cellXfs") { section = ln; continue; }
+                    if (ln == "fills" || ln == "borders" || ln == "cellStyleXfs" || ln == "dxfs" || ln == "tableStyles") { section = ""; continue; }
+                    if (section == "numFmts" && ln == "numFmt") {
+                        int id;
+                        if (int.TryParse(xr.GetAttribute("numFmtId"), out id)) custom[id] = xr.GetAttribute("formatCode") ?? "";
+                    } else if (section == "fonts" && ln == "font") {
+                        curFontStrike = false;
+                        if (xr.IsEmptyElement) fontStrike.Add(false);
+                        else inFont = true;
+                    } else if (section == "fonts" && inFont && ln == "strike") {
+                        curFontStrike = IsOn(xr);
+                    } else if (section == "cellXfs" && ln == "xf") {
+                        XfInfo x = new XfInfo();
+                        int fid, nid = 0;
+                        if (int.TryParse(xr.GetAttribute("fontId"), out fid)) x.FontId = fid;
+                        int.TryParse(xr.GetAttribute("numFmtId"), out nid);
+                        string code;
+                        if (!custom.TryGetValue(nid, out code)) code = null;
+                        x.IsDate = IsDateFmt(nid, code);
+                        xfs.Add(x);
+                    }
+                } else if (xr.NodeType == XmlNodeType.EndElement) {
+                    string ln = xr.LocalName;
+                    if (ln == "font" && inFont) { fontStrike.Add(curFontStrike); inFont = false; }
+                    else if (ln == section) section = "";
+                }
+            }
+        }
+    }
+
+    // run の取り消し線: 0 = 指定なし（セルのフォントを継承）, 1 = あり, 2 = なし
+    // rPr があり strike 要素が無い run は、Excel 上では取り消し線なしとして表示される
+    private static int RunCode(bool hasRPr, bool? strike) {
+        if (strike.HasValue) return strike.Value ? 1 : 2;
+        return hasRPr ? 2 : 0;
+    }
+
+    private static string StrikeLabel(bool cellStrike, List<int> runStrikes) {
+        if (runStrikes == null || runStrikes.Count == 0) return cellStrike ? "あり" : "";
+        bool any = false, all = true;
+        foreach (int rs in runStrikes) {
+            bool eff = (rs == 1) || (rs == 0 && cellStrike);
+            if (eff) any = true; else all = false;
+        }
+        if (any && all) return "あり";
+        if (any) return "一部あり";
+        return "";
+    }
+
+    private static void ParseRef(string addr, out int col, out int row) {
+        col = 0; row = 0;
+        if (string.IsNullOrEmpty(addr)) return;
+        int i = 0;
+        while (i < addr.Length && addr[i] == '$') i++;
+        while (i < addr.Length && char.IsLetter(addr[i])) { col = col * 26 + (char.ToUpperInvariant(addr[i]) - 'A' + 1); i++; }
+        while (i < addr.Length && addr[i] == '$') i++;
+        int r = 0;
+        while (i < addr.Length && char.IsDigit(addr[i])) { r = r * 10 + (addr[i] - '0'); i++; }
+        row = r;
+    }
+
+    public static string ColLetter(int col) {
+        string s = "";
+        while (col > 0) { int m = (col - 1) % 26; s = (char)('A' + m) + s; col = (col - 1) / 26; }
+        return s;
+    }
+
+    private static string FormatNumber(string v, XfInfo xf, bool date1904) {
+        if (xf != null && xf.IsDate) {
+            double d;
+            if (double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out d)) {
+                try {
+                    if (date1904) d += 1462.0;
+                    DateTime dt = DateTime.FromOADate(d);
+                    if (dt.TimeOfDay.TotalSeconds == 0) return dt.ToString("yyyy/MM/dd", CultureInfo.InvariantCulture);
+                    if (d < 1.0 && !date1904) return dt.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+                    return dt.ToString("yyyy/MM/dd HH:mm:ss", CultureInfo.InvariantCulture);
+                } catch { return v; }
+            }
+        }
+        return v;
+    }
+
+    private static void ReadSheet(ZipArchive zip, string entryName, List<SstItem> sst, List<bool> fontStrike, List<XfInfo> xfs, bool date1904, bool skipHiddenRow, V10LightSheet sheet) {
+        ZipArchiveEntry e = FindEntry(zip, entryName);
+        if (e == null) return;
+        List<RawCell> raws = new List<RawCell>();
+        Dictionary<string, SharedMaster> masters = new Dictionary<string, SharedMaster>();
+        using (Stream st = e.Open())
+        using (XmlReader xr = XmlReader.Create(st, ReaderSettings())) {
+            bool inSheetData = false;
+            bool inCell = false, inF = false, inV = false, inIs = false, inIsT = false, inIsRun = false, inIsRPr = false, inRPh = false;
+            string cRef = "", cType = "";
+            int sIdx = -1, curRow = 0, lastCol = 0;
+            bool curRowHidden = false;
+            StringBuilder fSb = new StringBuilder(), vSb = new StringBuilder(), isSb = new StringBuilder(), runSb = new StringBuilder();
+            string fType = "", fSi = "";
+            bool fSeen = false;
+            List<int> isRuns = null;
+            bool isRunHasRPr = false;
+            bool? isRunStrike = null;
+
+            while (xr.Read()) {
+                XmlNodeType nt = xr.NodeType;
+                if (nt == XmlNodeType.Element) {
+                    string ln = xr.LocalName;
+                    if (!inSheetData) {
+                        if (ln == "sheetData") { if (!xr.IsEmptyElement) inSheetData = true; }
+                        continue;
+                    }
+                    if (!inCell) {
+                        if (ln == "row") {
+                            int r;
+                            if (int.TryParse(xr.GetAttribute("r"), out r)) curRow = r; else curRow++;
+                            lastCol = 0;
+                            string hAttr = xr.GetAttribute("hidden");
+                            curRowHidden = (hAttr == "1" || hAttr == "true");
+                        } else if (ln == "c") {
+                            cRef = xr.GetAttribute("r") ?? "";
+                            cType = xr.GetAttribute("t") ?? "";
+                            string sAttr = xr.GetAttribute("s");
+                            sIdx = -1;
+                            if (!string.IsNullOrEmpty(sAttr)) int.TryParse(sAttr, out sIdx);
+                            int col;
+                            if (!string.IsNullOrEmpty(cRef)) {
+                                int rr;
+                                ParseRef(cRef, out col, out rr);
+                                if (rr > 0) curRow = rr;
+                            } else {
+                                col = lastCol + 1;
+                                cRef = ColLetter(col) + curRow.ToString(CultureInfo.InvariantCulture);
+                            }
+                            lastCol = col;
+                            fSb.Length = 0; vSb.Length = 0; isSb.Length = 0;
+                            fType = ""; fSi = ""; fSeen = false;
+                            inF = inV = inIs = inIsT = inIsRun = inIsRPr = inRPh = false;
+                            isRuns = null; isRunStrike = null;
+                            if (!xr.IsEmptyElement) inCell = true;
+                        } else if (ln == "sheetData") {
+                        }
+                        continue;
+                    }
+                    // セル内部
+                    if (ln == "f") {
+                        fSeen = true;
+                        fType = xr.GetAttribute("t") ?? "";
+                        fSi = xr.GetAttribute("si") ?? "";
+                        if (!xr.IsEmptyElement) inF = true;
+                    } else if (ln == "v") {
+                        if (!xr.IsEmptyElement) inV = true;
+                    } else if (ln == "is") {
+                        if (!xr.IsEmptyElement) inIs = true;
+                    } else if (inIs) {
+                        if (ln == "rPh") { if (!xr.IsEmptyElement) inRPh = true; }
+                        else if (inRPh) { }
+                        else if (ln == "r") { inIsRun = !xr.IsEmptyElement; isRunStrike = null; isRunHasRPr = false; runSb.Length = 0; }
+                        else if (ln == "rPr") { isRunHasRPr = true; if (!xr.IsEmptyElement) inIsRPr = true; }
+                        else if (inIsRPr && ln == "strike") { isRunStrike = IsOn(xr); }
+                        else if (ln == "t") { if (!xr.IsEmptyElement) inIsT = true; }
+                    }
+                } else if (nt == XmlNodeType.Text || nt == XmlNodeType.CDATA || nt == XmlNodeType.SignificantWhitespace || nt == XmlNodeType.Whitespace) {
+                    if (inCell) {
+                        if (inF) fSb.Append(xr.Value);
+                        else if (inV) vSb.Append(xr.Value);
+                        else if (inIsT && !inRPh) { isSb.Append(xr.Value); if (inIsRun) runSb.Append(xr.Value); }
+                    }
+                } else if (nt == XmlNodeType.EndElement) {
+                    string ln = xr.LocalName;
+                    if (!inSheetData) continue;
+                    if (inCell) {
+                        if (ln == "f") inF = false;
+                        else if (ln == "v") inV = false;
+                        else if (ln == "t" && inIsT) inIsT = false;
+                        else if (ln == "rPh") inRPh = false;
+                        else if (ln == "rPr" && inIs) inIsRPr = false;
+                        else if (ln == "r" && inIs) {
+                            if (runSb.Length > 0) {
+                                if (isRuns == null) isRuns = new List<int>();
+                                isRuns.Add(RunCode(isRunHasRPr, isRunStrike));
+                            }
+                            inIsRun = false;
+                        } else if (ln == "is") inIs = false;
+                        else if (ln == "c") {
+                            inCell = false;
+                            int col, row;
+                            ParseRef(cRef, out col, out row);
+                            if (row <= 0) row = curRow;
+                            XfInfo xf = (sIdx >= 0 && sIdx < xfs.Count) ? xfs[sIdx] : null;
+                            bool cellStrike = false;
+                            if (xf != null && xf.FontId >= 0 && xf.FontId < fontStrike.Count) cellStrike = fontStrike[xf.FontId];
+
+                            string vText = vSb.ToString();
+                            string disp = "";
+                            List<int> runs = null;
+                            if (cType == "s") {
+                                int idx;
+                                if (int.TryParse(vText, out idx) && idx >= 0 && idx < sst.Count) {
+                                    disp = sst[idx].Text;
+                                    runs = sst[idx].RunStrikes;
+                                }
+                            } else if (cType == "inlineStr") {
+                                disp = isSb.ToString();
+                                runs = isRuns;
+                            } else if (cType == "b") {
+                                disp = (vText == "1" || vText == "true") ? "TRUE" : "FALSE";
+                            } else if (cType == "str" || cType == "e") {
+                                disp = vText;
+                            } else if (cType == "d") {
+                                DateTime dt;
+                                if (DateTime.TryParse(vText, CultureInfo.InvariantCulture, DateTimeStyles.None, out dt)) {
+                                    disp = dt.TimeOfDay.TotalSeconds == 0 ? dt.ToString("yyyy/MM/dd", CultureInfo.InvariantCulture) : dt.ToString("yyyy/MM/dd HH:mm:ss", CultureInfo.InvariantCulture);
+                                } else disp = vText;
+                            } else {
+                                disp = FormatNumber(vText, xf, date1904);
+                            }
+
+                            if (skipHiddenRow && curRowHidden) continue;
+                            string fText = fSb.ToString();
+                            bool hasFormula = fSeen;
+                            if (string.IsNullOrEmpty(disp.Trim()) && !hasFormula) continue;
+
+                            V10LightCell cell = new V10LightCell();
+                            cell.Row = row;
+                            cell.Col = col;
+                            cell.Address = ColLetter(col) + row.ToString(CultureInfo.InvariantCulture);
+                            cell.Value = disp;
+                            cell.Strike = StrikeLabel(cellStrike, runs);
+                            RawCell rc = new RawCell();
+                            rc.Cell = cell;
+                            if (hasFormula) {
+                                if (fType == "shared" && !string.IsNullOrEmpty(fSi)) {
+                                    rc.SharedSi = fSi;
+                                    rc.SharedHasText = fText.Length > 0;
+                                    if (fText.Length > 0) {
+                                        SharedMaster m = new SharedMaster();
+                                        m.Formula = fText; m.Row = row; m.Col = col;
+                                        masters[fSi] = m;
+                                    }
+                                    cell.Formula = fText;
+                                } else {
+                                    cell.Formula = fText;
+                                }
+                            }
+                            raws.Add(rc);
+                        }
+                    } else if (ln == "sheetData") {
+                        inSheetData = false;
+                    }
+                }
+            }
+        }
+        foreach (RawCell rc in raws) {
+            if (rc.SharedSi != null) {
+                SharedMaster m;
+                if (masters.TryGetValue(rc.SharedSi, out m)) {
+                    string f = rc.SharedHasText ? m.Formula : ShiftFormula(m.Formula, rc.Cell.Row - m.Row, rc.Cell.Col - m.Col);
+                    rc.Cell.Formula = f;
+                }
+            }
+            if (rc.Cell.Formula != null && rc.Cell.Formula.Length > 0) {
+                rc.Cell.Formula = rc.Cell.Formula.StartsWith("=") ? rc.Cell.Formula : ("=" + rc.Cell.Formula);
+            } else if (rc.SharedSi != null || rc.Cell.Formula == "") {
+                // 数式セルだが本文が取れない場合も "=" は付けない
+            }
+            sheet.Cells.Add(rc.Cell);
+        }
+        sheet.Cells.Sort(delegate(V10LightCell a, V10LightCell b) {
+            int c = a.Row.CompareTo(b.Row);
+            if (c != 0) return c;
+            return a.Col.CompareTo(b.Col);
+        });
+    }
+
+    private static bool IsIdentChar(char c) {
+        return char.IsLetterOrDigit(c) || c == '_' || c == '.' || c == '\\';
+    }
+
+    // 共有数式を相対参照のずれ分だけ移動する
+    public static string ShiftFormula(string f, int dRow, int dCol) {
+        if (string.IsNullOrEmpty(f) || (dRow == 0 && dCol == 0)) return f;
+        StringBuilder sb = new StringBuilder(f.Length + 8);
+        int i = 0;
+        int n = f.Length;
+        while (i < n) {
+            char ch = f[i];
+            if (ch == '"') {
+                int j = i + 1;
+                while (j < n) {
+                    if (f[j] == '"') {
+                        if (j + 1 < n && f[j + 1] == '"') { j += 2; continue; }
+                        j++; break;
+                    }
+                    j++;
+                }
+                sb.Append(f, i, j - i);
+                i = j;
+                continue;
+            }
+            if (ch == '\'') {
+                int j = i + 1;
+                while (j < n) {
+                    if (f[j] == '\'') {
+                        if (j + 1 < n && f[j + 1] == '\'') { j += 2; continue; }
+                        j++; break;
+                    }
+                    j++;
+                }
+                sb.Append(f, i, j - i);
+                i = j;
+                continue;
+            }
+            if (ch == '[') {
+                int depth = 0;
+                int j = i;
+                while (j < n) {
+                    if (f[j] == '[') depth++;
+                    else if (f[j] == ']') { depth--; if (depth == 0) { j++; break; } }
+                    j++;
+                }
+                sb.Append(f, i, j - i);
+                i = j;
+                continue;
+            }
+            bool prevOk = (i == 0) || !IsIdentChar(f[i - 1]);
+            if (prevOk && (ch == '$' || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z'))) {
+                int j = i;
+                bool colAbs = false;
+                if (f[j] == '$') { colAbs = true; j++; }
+                int ls = j;
+                while (j < n && ((f[j] >= 'A' && f[j] <= 'Z') || (f[j] >= 'a' && f[j] <= 'z'))) j++;
+                int letterCount = j - ls;
+                bool rowAbs = false;
+                if (j < n && f[j] == '$') { rowAbs = true; j++; }
+                int ds = j;
+                while (j < n && char.IsDigit(f[j])) j++;
+                int digitCount = j - ds;
+                bool boundaryAfter = (j >= n) || (!IsIdentChar(f[j]) && f[j] != '(' && f[j] != '!' && f[j] != '$');
+                if (letterCount >= 1 && letterCount <= 3 && digitCount >= 1 && digitCount <= 7 && boundaryAfter) {
+                    string letters = f.Substring(ls, letterCount).ToUpperInvariant();
+                    int col = 0;
+                    foreach (char lc in letters) col = col * 26 + (lc - 'A' + 1);
+                    int row = int.Parse(f.Substring(ds, digitCount), CultureInfo.InvariantCulture);
+                    if (col <= 16384 && row >= 1 && row <= 1048576) {
+                        int nc = colAbs ? col : col + dCol;
+                        int nr = rowAbs ? row : row + dRow;
+                        if (nc < 1 || nr < 1 || nc > 16384 || nr > 1048576) {
+                            sb.Append("#REF!");
+                        } else {
+                            if (colAbs) sb.Append('$');
+                            sb.Append(ColLetter(nc));
+                            if (rowAbs) sb.Append('$');
+                            sb.Append(nr.ToString(CultureInfo.InvariantCulture));
+                        }
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+            sb.Append(ch);
+            i++;
+        }
+        return sb.ToString();
+    }
+
+    public static string CsvField(string s) {
+        if (s == null) return "";
+        if (s.IndexOf(',') >= 0 || s.IndexOf('"') >= 0 || s.IndexOf('\r') >= 0 || s.IndexOf('\n') >= 0) {
+            return "\"" + s.Replace("\"", "\"\"") + "\"";
+        }
+        return s;
+    }
+
+    // 1ブック分のCSV本文（見出し行つき、CRLF）
+    public static string BuildCsv(V10LightBook book, string fileLabel) {
+        StringBuilder sb = new StringBuilder(65536);
+        sb.Append("ファイル,シート,シート状態,アドレス,行番号,列番号,表示値,数式,取り消し線\r\n");
+        foreach (V10LightSheet sh in book.Sheets) {
+            foreach (V10LightCell c in sh.Cells) {
+                sb.Append(CsvField(fileLabel)).Append(',');
+                sb.Append(CsvField(sh.Name)).Append(',');
+                sb.Append(sh.Hidden ? "非表示" : "").Append(',');
+                sb.Append(c.Address).Append(',');
+                sb.Append(c.Row.ToString(CultureInfo.InvariantCulture)).Append(',');
+                sb.Append(c.Col.ToString(CultureInfo.InvariantCulture)).Append(',');
+                sb.Append(CsvField(c.Value)).Append(',');
+                sb.Append(CsvField(c.Formula)).Append(',');
+                sb.Append(c.Strike).Append("\r\n");
+            }
+        }
+        return sb.ToString();
+    }
+
+    public static int CountCells(V10LightBook book) {
+        int n = 0;
+        foreach (V10LightSheet sh in book.Sheets) n += sh.Cells.Count;
+        return n;
+    }
+
+    // v10 の txt と同じシート見出しに続けて、軽量のセル一覧だけを書き出す
+    public static string BuildSheetBlock(string relPath, V10LightSheet sh) {
+        StringBuilder sb = new StringBuilder(4096);
+        sb.Append("【").Append(relPath).Append("】【").Append(sh.Name).Append("】");
+        if (sh.Hidden) sb.Append(" [非表示シート]");
+        sb.Append("\r\n");
+        sb.Append("[セル一覧（軽量）]\r\n");
+        sb.Append("アドレス,表示値,数式,取り消し線\r\n");
+        foreach (V10LightCell c in sh.Cells) {
+            sb.Append(c.Address).Append(',');
+            sb.Append(CsvField(c.Value)).Append(',');
+            sb.Append(CsvField(c.Formula)).Append(',');
+            sb.Append(c.Strike).Append("\r\n");
+        }
+        sb.Append("\r\n");
+        return sb.ToString();
+    }
+}
+"@
+Add-Type -TypeDefinition $v10LightTxtCs -Language CSharp -ReferencedAssemblies $fastRefAsms
+
 # ===== 埋め込み画像 PDF 出力（NotebookLM 向け・しおり付き）: System.Drawing を使うため解析クラスとは別の Add-Type =====
 $excelImgPdfCs = @"
 using System;
@@ -7241,6 +7911,143 @@ function Get-ComSheetShapeSection {
     return $sb.ToString()
 }
 
+
+function Split-V10CsvLine {
+    param([string]$Line)
+    $fields = New-Object System.Collections.Generic.List[string]
+    $sb = New-Object System.Text.StringBuilder
+    $inQuotes = $false
+    $i = 0
+    while ($i -lt $Line.Length) {
+        $ch = $Line[$i]
+        if ($inQuotes) {
+            if ($ch -eq '"') {
+                if (($i + 1) -lt $Line.Length -and $Line[$i + 1] -eq '"') {
+                    [void]$sb.Append('"')
+                    $i++
+                } else {
+                    $inQuotes = $false
+                }
+            } else {
+                [void]$sb.Append($ch)
+            }
+        } else {
+            if ($ch -eq '"') {
+                $inQuotes = $true
+            } elseif ($ch -eq ',') {
+                $fields.Add($sb.ToString()) | Out-Null
+                [void]$sb.Clear()
+            } else {
+                [void]$sb.Append($ch)
+            }
+        }
+        $i++
+    }
+    $fields.Add($sb.ToString()) | Out-Null
+    return ,$fields.ToArray()
+}
+
+function Join-V10CsvFields {
+    param([string[]]$Fields)
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($f in $Fields) {
+        $v = if ($null -eq $f) { "" } else { [string]$f }
+        if ($v.IndexOf(',') -ge 0 -or $v.IndexOf('"') -ge 0 -or $v.IndexOf([char]13) -ge 0 -or $v.IndexOf([char]10) -ge 0) {
+            $out.Add('"' + $v.Replace('"', '""') + '"') | Out-Null
+        } else {
+            $out.Add($v) | Out-Null
+        }
+    }
+    return ($out -join ',')
+}
+
+# Excel COM で読んだシート本文から、軽量のセル一覧だけを取り出す（.xls や高速読込できなかったブック用）
+function Convert-V10BlockToLightweight {
+    param([string]$Block)
+    $lines = $Block -split "`r`n"
+    $header = if ($lines.Count -gt 0) { $lines[0] } else { "" }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append($header)
+    [void]$sb.Append("`r`n")
+    [void]$sb.Append("[セル一覧（軽量）]`r`n")
+    [void]$sb.Append("アドレス,表示値,数式,取り消し線`r`n")
+    $inDetail = $false
+    $seenHeader = $false
+    $records = New-Object System.Collections.Generic.List[string]
+    $buf = ""
+    for ($i = 1; $i -lt $lines.Count; $i++) {
+        $line = $lines[$i]
+        if (-not $inDetail) {
+            if ($line -eq "[セル詳細]") { $inDetail = $true }
+            continue
+        }
+        if ($buf.Length -eq 0 -and ($line -eq "" -or $line.StartsWith("["))) { break }
+        if ($buf.Length -gt 0) { $buf += "`n" + $line } else { $buf = $line }
+        $q = 0
+        foreach ($ch in $buf.ToCharArray()) { if ($ch -eq '"') { $q++ } }
+        if (($q % 2) -ne 0) { continue }
+        $rec = $buf
+        $buf = ""
+        if (-not $seenHeader) { $seenHeader = $true; continue }
+        $fields = Split-V10CsvLine -Line $rec
+        if ($fields.Count -lt 13) { continue }
+        $addr = $fields[0]
+        $disp = $fields[3]
+        $formula = $fields[4]
+        $strike = $fields[12]
+        if ([string]::IsNullOrWhiteSpace($disp) -and [string]::IsNullOrEmpty($formula)) { continue }
+        if ($strike -eq "なし" -or $strike -eq "-") { $strike = "" }
+        $records.Add((Join-V10CsvFields -Fields @($addr, $disp, $formula, $strike))) | Out-Null
+    }
+    foreach ($r in $records) {
+        [void]$sb.Append($r)
+        [void]$sb.Append("`r`n")
+    }
+    [void]$sb.Append("`r`n")
+    return $sb.ToString()
+}
+
+function Convert-V10SheetItemsToLightweight {
+    param(
+        [string]$SrcDir,
+        [System.Collections.ArrayList]$SheetItems,
+        [bool]$SkipHiddenSheet,
+        [bool]$SkipHiddenRow,
+        [string]$LogOutPath,
+        [System.Text.Encoding]$LogEncoding
+    )
+    $cache = @{}
+    foreach ($item in $SheetItems) {
+        $wbPath = Join-Path $SrcDir ($item.RelPath -replace '/', '\')
+        $extLower = [System.IO.Path]::GetExtension($wbPath).ToLower()
+        $newBlock = $null
+        if ($extLower -eq ".xlsx" -or $extLower -eq ".xlsm") {
+            try {
+                if (-not $cache.ContainsKey($wbPath)) {
+                    $cache[$wbPath] = [V10LightEngine]::ReadBook($wbPath, (-not $SkipHiddenSheet), $SkipHiddenRow)
+                }
+                $book = $cache[$wbPath]
+                $match = $null
+                foreach ($sh in $book.Sheets) {
+                    if ($sh.Name -eq [string]$item.SheetName) { $match = $sh; break }
+                }
+                if ($null -ne $match) {
+                    $newBlock = [V10LightEngine]::BuildSheetBlock([string]$item.RelPath, $match)
+                }
+            } catch {
+                $newBlock = $null
+                $ts = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+                [System.IO.File]::AppendAllText($LogOutPath, "[$ts] [WARN:軽量出力] " + $item.RelPath + " / " + $item.SheetName + " : " + $_.Exception.Message + "`r`n", $LogEncoding)
+            }
+        }
+        if ($null -eq $newBlock) {
+            $newBlock = Convert-V10BlockToLightweight -Block ([string]$item.Block)
+        }
+        $item.Block = $newBlock
+        $item.Chars = $newBlock.Length
+    }
+}
+
 function Invoke-ExcelToCsv {
     param(
         [string]$SrcDir,
@@ -7255,7 +8062,8 @@ function Invoke-ExcelToCsv {
         [bool]$ExportImagesToPdf = $false,
         $ImgPdfOptions = $null,
         [string]$PdfMode = "Sheet",
-        $SheetPdfOptions = $null
+        $SheetPdfOptions = $null,
+        [bool]$Lightweight = $false
     )
 
     if ($TargetCount -le 0) {
@@ -7292,6 +8100,7 @@ function Invoke-ExcelToCsv {
     [int]$comOkCount = 0
     $startStamp = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
     [System.IO.File]::WriteAllText($logOutPath, "=== Excel設計書 CSV化ツール 処理ログ ($startStamp) ===`r`n対象フォルダ: $SrcDir`r`n対象ファイル数: $($files.Count) 件`r`n`r`n", $utf8NoBom)
+    $txtEncoding = if ($Lightweight) { New-Object System.Text.UTF8Encoding($true) } else { $utf8NoBom }
     [int]$fastOkCount = 0
     [int]$fallbackCount = 0
     [int]$comErrCount = 0
@@ -7897,6 +8706,11 @@ function Invoke-ExcelToCsv {
         }
     }
 
+    # ===== 軽量txt出力: PDF 用の画像収集が終わったあと、txt 本文だけを軽量にする =====
+    if ($Lightweight) {
+        Convert-V10SheetItemsToLightweight -SrcDir $SrcDir -SheetItems $sheetItems -SkipHiddenSheet $SkipHiddenSheet -SkipHiddenRow $SkipHiddenRow -LogOutPath $logOutPath -LogEncoding $utf8NoBom
+    }
+
     $groupKeys = New-Object System.Collections.Generic.List[string]
     $groupMap = @{}
     foreach ($item in $sheetItems) {
@@ -7938,7 +8752,7 @@ function Invoke-ExcelToCsv {
                 $isCloseToTarget = ($currentChars -ge $targetChars) -or (($currentChars + $item.Chars - $targetChars) -gt ($targetChars - $currentChars))
 
                 if ($needForceSplit -or $isCloseToTarget) {
-                    $stat = Write-PartFile -OutDir $OutDir -Prefix $Prefix -SubFolders $subFolders -PartNum $partNum -BodySb $sb -PartEntries $partEntries -Encoding $utf8NoBom
+                    $stat = Write-PartFile -OutDir $OutDir -Prefix $Prefix -SubFolders $subFolders -PartNum $partNum -BodySb $sb -PartEntries $partEntries -Encoding $txtEncoding
                     $partStats.Add($stat) | Out-Null
                     foreach ($pe in $partEntries) {
                         $pe.OutFile = $stat.FileName
@@ -7959,7 +8773,7 @@ function Invoke-ExcelToCsv {
         }
 
         if ($partEntries.Count -gt 0) {
-            $stat = Write-PartFile -OutDir $OutDir -Prefix $Prefix -SubFolders $subFolders -PartNum $partNum -BodySb $sb -PartEntries $partEntries -Encoding $utf8NoBom
+            $stat = Write-PartFile -OutDir $OutDir -Prefix $Prefix -SubFolders $subFolders -PartNum $partNum -BodySb $sb -PartEntries $partEntries -Encoding $txtEncoding
             $partStats.Add($stat) | Out-Null
             foreach ($pe in $partEntries) {
                 $pe.OutFile = $stat.FileName
@@ -7992,7 +8806,7 @@ function Invoke-ExcelToCsv {
         $indexSb.AppendLine("| $($item.OutFile) | $($item.RelPath) | $safeSheet | $($item.RowCount) | $($item.Chars) |") | Out-Null
     }
     $indexPath = Join-Path $OutDir $indexFileName
-    [System.IO.File]::WriteAllText($indexPath, $indexSb.ToString(), $utf8NoBom)
+    [System.IO.File]::WriteAllText($indexPath, $indexSb.ToString(), $txtEncoding)
 
     $endStamp = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
     [System.IO.File]::AppendAllText($logOutPath, "`r`n=== 処理完了 ($endStamp) ===`r`n高速読込成功: $fastOkCount 件 / 高速読込不可(COM切替): $fallbackCount 件 / COMエラー: $comErrCount 件`r`n", $utf8NoBom)
@@ -8061,7 +8875,7 @@ function Get-ImgPdfCfg {
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "Excel設計書 CSV化・分割ツール v10 (詳細・高速版)"
-$form.Size = New-Object System.Drawing.Size(580, 595)
+$form.Size = New-Object System.Drawing.Size(580, 623)
 $form.StartPosition = "CenterScreen"
 $form.FormBorderStyle = "FixedDialog"
 $form.MaximizeBox = $false
@@ -8162,10 +8976,17 @@ $chkIncludeXlsm.Size = New-Object System.Drawing.Size(320, 22)
 $chkIncludeXlsm.Checked = if ($null -ne $cfg -and $null -ne $cfg.IncludeXlsm) { [bool]$cfg.IncludeXlsm } else { $false }
 $form.Controls.Add($chkIncludeXlsm)
 
+$chkLightweight = New-Object System.Windows.Forms.CheckBox
+$chkLightweight.Text = "軽量出力（デザイン・条件付き書式を除外し、値・数式・取り消し線のみ）"
+$chkLightweight.Location = New-Object System.Drawing.Point(120, 214)
+$chkLightweight.Size = New-Object System.Drawing.Size(430, 22)
+$chkLightweight.Checked = $false
+$form.Controls.Add($chkLightweight)
+
 # --- PDF 出力（NotebookLM向け・しおり付き・自動分割） ---
 $grpImgPdf = New-Object System.Windows.Forms.GroupBox
 $grpImgPdf.Text = "PDF 出力（NotebookLM向け・しおり付き・自動分割）"
-$grpImgPdf.Location = New-Object System.Drawing.Point(15, 218)
+$grpImgPdf.Location = New-Object System.Drawing.Point(15, 246)
 $grpImgPdf.Size = New-Object System.Drawing.Size(545, 222)
 $form.Controls.Add($grpImgPdf)
 
@@ -8384,13 +9205,13 @@ $cmbPdfMode.Add_SelectedIndexChanged($updatePdfUiState)
 $lblStatus = New-Object System.Windows.Forms.Label
 $lblStatus.Text = "待機中"
 if ($script:ConfigLoadWarning) { $lblStatus.Text = $script:ConfigLoadWarning }
-$lblStatus.Location = New-Object System.Drawing.Point(15, 449)
+$lblStatus.Location = New-Object System.Drawing.Point(15, 477)
 $lblStatus.Size = New-Object System.Drawing.Size(530, 20)
 $form.Controls.Add($lblStatus)
 
 $btnRun = New-Object System.Windows.Forms.Button
 $btnRun.Text = "CSV化・分割保存を実行"
-$btnRun.Location = New-Object System.Drawing.Point(175, 480)
+$btnRun.Location = New-Object System.Drawing.Point(175, 508)
 $btnRun.Size = New-Object System.Drawing.Size(210, 36)
 $btnRun.Add_Click({
     $src = $txtSrc.Text.Trim()
@@ -8499,7 +9320,7 @@ $btnRun.Add_Click({
         $imgPdfOpt.MaxWidthPx = [int]$imgMaxWVal
         $imgPdfOpt.MaxPages = [int]$imgMaxPagesVal
         $imgPdfOpt.MaxSizeMB = [double]$imgMaxMBVal
-        Invoke-ExcelToCsv -SrcDir $src -OutDir $out -Prefix $prefix -IncludeSubFolder $incSub -TargetCount $targetCount -SkipHiddenSheet $chkSkipHiddenSheet.Checked -SkipHiddenRow $chkSkipHiddenRow.Checked -IncludeXlsm $chkIncludeXlsm.Checked -StatusLabel $lblStatus -ExportImagesToPdf $chkImgPdf.Checked -ImgPdfOptions $imgPdfOpt -PdfMode $selectedPdfMode -SheetPdfOptions $sheetPdfOpt
+        Invoke-ExcelToCsv -SrcDir $src -OutDir $out -Prefix $prefix -IncludeSubFolder $incSub -TargetCount $targetCount -SkipHiddenSheet $chkSkipHiddenSheet.Checked -SkipHiddenRow $chkSkipHiddenRow.Checked -IncludeXlsm $chkIncludeXlsm.Checked -StatusLabel $lblStatus -ExportImagesToPdf $chkImgPdf.Checked -ImgPdfOptions $imgPdfOpt -PdfMode $selectedPdfMode -SheetPdfOptions $sheetPdfOpt -Lightweight $chkLightweight.Checked
     } catch {
         $lblStatus.Text = "エラー発生"
         $errFileLine = if ($script:LastErrorFile) { "`n対象ファイル: $($script:LastErrorFile)" } else { "" }
