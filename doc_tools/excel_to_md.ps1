@@ -2991,7 +2991,9 @@ public class ExcelImagePdfExporter {
         pdfFiles.Clear();
         if (items.Count == 0) return new string[0];
         if (opt == null) opt = new ExcelImgPdfOptions();
-        string baseName = (prefix == null ? "" : prefix) + "images";
+        string pfx = (prefix == null ? "" : prefix.Trim());
+        if (pfx.Length > 0 && !pfx.EndsWith("_") && !pfx.EndsWith("-")) pfx = pfx + "_";
+        string baseName = pfx + "images";
         List<string> written = ExcelImgPdfWriter.WritePdfFiles(outDir, baseName, items, opt, "");
         pdfFiles.AddRange(written);
 
@@ -3003,7 +3005,7 @@ public class ExcelImagePdfExporter {
                 CsvField(it.PdfFileName) + "," + (it.PdfPage > 0 ? it.PdfPage.ToString(CultureInfo.InvariantCulture) : "") + "," +
                 it.OverlayShapeCount.ToString(CultureInfo.InvariantCulture) + "," + CsvField(it.OverlaySummary ?? "") + "," + CsvField(string.IsNullOrEmpty(it.CaptureMode) ? "元画像" : it.CaptureMode) + "\r\n");
         }
-        indexPath = Path.Combine(outDir, (prefix == null ? "" : prefix) + "images_index.csv");
+        indexPath = Path.Combine(outDir, pfx + "images_index.csv");
         File.WriteAllText(indexPath, csv.ToString(), new UTF8Encoding(true));
         return pdfFiles.ToArray();
     }
@@ -4373,8 +4375,16 @@ public static class ExcelSheetPdfMerger
             }
         }
 
-        // Write sheets_pdf_index.csv (UTF-8 BOM)
-        string csvPath = Path.Combine(outDir, "sheets_pdf_index.csv");
+        // Write sheets_pdf_index.csv (UTF-8 BOM) using baseName prefix
+        string csvFileName = "sheets_pdf_index.csv";
+        if (!string.IsNullOrEmpty(baseName))
+        {
+            if (baseName.EndsWith("_sheets_all", StringComparison.OrdinalIgnoreCase))
+                csvFileName = baseName.Substring(0, baseName.Length - "_sheets_all".Length) + "_sheets_pdf_index.csv";
+            else if (!string.Equals(baseName, "sheets_all", StringComparison.OrdinalIgnoreCase))
+                csvFileName = baseName + "_index.csv";
+        }
+        string csvPath = Path.Combine(outDir, csvFileName);
         StringBuilder sb = new StringBuilder();
         sb.AppendLine("PDFファイル,ブック名,シート名,開始ページ,ページ数,元PDFサイズKB,状態");
         for (int i = 0; i < result.IndexRows.Count; i++)
@@ -5174,6 +5184,7 @@ function Get-SheetEffectiveBounds {
 function Invoke-ExcelSheetPdfExport {
     param(
         [array]$Files,
+        [string]$Prefix = "",
         [string]$SrcDir,
         [string]$OutDir,
         [ExcelSheetPdfOptions]$SheetPdfOpt,
@@ -5373,7 +5384,9 @@ function Invoke-ExcelSheetPdfExport {
             $StatusLabel.Text = "有効シート全体PDF: 結合・軽量化・しおり作成中..."
             [System.Windows.Forms.Application]::DoEvents()
         }
-        $res = [ExcelSheetPdfMerger]::MergeAndSplit($OutDir, "sheets_all", $inputs, $SheetPdfOpt)
+        $safePfx = Sanitize-FileNamePart -Name $Prefix
+        $pdfBaseName = if (-not [string]::IsNullOrEmpty($safePfx)) { $safePfx + "_sheets_all" } else { "sheets_all" }
+        $res = [ExcelSheetPdfMerger]::MergeAndSplit($OutDir, $pdfBaseName, $inputs, $SheetPdfOpt)
         if ($LogOutPath) {
             $rawKB = [Math]::Round($res.TotalRawBytes / 1024.0, 1)
             $outKB = [Math]::Round($res.TotalOutputBytes / 1024.0, 1)
@@ -6994,7 +7007,7 @@ function Invoke-ExcelToMd {
     if ($ExportImagesToPdf -and $PdfMode -eq "Sheet") {
         try {
             if ($null -eq $SheetPdfOptions) { $SheetPdfOptions = New-Object ExcelSheetPdfOptions }
-            $sheetRes = Invoke-ExcelSheetPdfExport -Files $files -SrcDir $SrcDir -OutDir $OutDir -SheetPdfOpt $SheetPdfOptions -LogOutPath $logOutPath -StatusLabel $StatusLabel
+            $sheetRes = Invoke-ExcelSheetPdfExport -Files $files -Prefix $Prefix -SrcDir $SrcDir -OutDir $OutDir -SheetPdfOpt $SheetPdfOptions -LogOutPath $logOutPath -StatusLabel $StatusLabel
             $rawKB = [Math]::Round($sheetRes.TotalRawBytes / 1024.0, 1)
             $outKB = [Math]::Round($sheetRes.TotalOutputBytes / 1024.0, 1)
             $pdfNames = ($sheetRes.WrittenPdfPaths | ForEach-Object { Split-Path -Leaf $_ }) -join ", "
