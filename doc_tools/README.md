@@ -11,10 +11,11 @@ Windows 標準の PowerShell 5.1 と C# 5.0（.NET Framework）で動作する G
 - `mp4_transcriber.ps1`: 動画・音声ファイルのオフライン文字起こし（`whisper.cpp`）と音声抽出
 - `md_to_pdf_gui.ps1`: Markdown → しおり付き PDF（Edge 印刷＋純 C# N-up／多階層フォルダしおり）・画像フォルダ → Markdown・複数 Markdown フォルダ結合（アプリ内に「使い方・設定ガイド」タブあり）
 - `xls_to_xlsx.ps1`: `.xls` を `.xlsx` に変換し、元のフォルダ構成を保ったまま別フォルダへ保存（GUI／コマンドライン）
+- `text_splitter.ps1`: テキストを行数・ファイルサイズ・分割数で分割し、読み込み時の文字コードを自動判定。出力の改行コード（CRLF / LF / 元のまま）と文字コード（UTF-8 BOMあり / BOMなし / 元のまま）を選択（GUI／コマンドライン）
 - `excel_to_csv_light.ps1`: Excel (`.xlsx` / `.xlsm`) から、罫線・条件付き書式などを除き、セルの値・数式・取り消し線・文字色・背景色・太字だけを軽量CSVへ出力（Excel不要・GUI／コマンドライン）
 
 ## 配布 ZIP
-- `../doc_tools_utf8.zip`: 上記 9 本を UTF-8（BOM 付き）`.ps1.txt` としてまとめたアーカイブです。
+- `../doc_tools_utf8.zip`: 上記 10 本を UTF-8（BOM 付き）`.ps1.txt` としてまとめたアーカイブです。
 
 ## 外部ツールの入手先（whisper.cpp / ffmpeg / mermaid-cli）
 
@@ -113,3 +114,14 @@ Excel (`.xlsx` / `.xlsm`) を OpenXML から直接読み、罫線・斜体・条
 - **`.xls`**: 対象外です。ログに案内を出してスキップします。`xls_to_xlsx.ps1` で `.xlsx` に変換してから実行してください。Excel の一時ファイル `~$...` は無視します。
 - **出力先**: 入力フォルダと同じ出力フォルダは指定できません。出力フォルダが入力フォルダの中にある場合は、その出力フォルダ配下を読み込みません。
 - **文字コード**: 出力CSVは UTF-8（BOM 付き）です。
+
+## テキスト分割（`text_splitter.ps1`）
+
+テキストファイルを分割して別フォルダへ保存します。
+
+- **入力**: 1ファイル、またはフォルダ（サブフォルダを含めるか、サブフォルダ構成を維持するかを選択）。フォルダ入力時は拡張子フィルタ（既定 `.txt;.md;.csv;.log;.sh;.ps1;.tsv;.json;.xml;.yaml;.yml`、空または `*` で全ファイル）。
+- **文字コード自動判定**: UTF-8 BOM / UTF-16 LE・BE / UTF-32 LE・BE の BOM を判定し、BOM なしは UTF-8 を厳格に確認してから EUC-JP と Shift_JIS（CP932）を判別します。検出した文字コードと改行コード（CRLF / LF / CR / 混在 / 改行なし）をログに出します。
+- **分割方法**: 行数（既定 1000）、ファイルサイズ（KB / MB、行の途中では切らない）、分割数（N等分）。先頭 N 行のヘッダーを各分割ファイルに付けられます。
+- **出力**: 改行コードは CRLF（既定）/ LF / 元のまま維持。文字コードは UTF-8 BOMあり（既定）/ UTF-8 BOMなし / 元のまま維持。「Windows標準」「Linux / .sh向け」のプリセットボタンがあります。
+- **出力ファイル名**: `<元ファイル名>_part001.<拡張子>`。
+- **コマンドライン**: `powershell -ExecutionPolicy Bypass -File .\text_splitter.ps1 -Headless -InputPath "C:\in\a.txt" -OutputDir "C:\out" -SplitMode lines -LinesPerFile 1000`
