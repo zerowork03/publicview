@@ -12,10 +12,11 @@ Windows 標準の PowerShell 5.1 と C# 5.0（.NET Framework）で動作する G
 - `md_to_pdf_gui.ps1`: Markdown → しおり付き PDF（Edge 印刷＋純 C# N-up／多階層フォルダしおり）・画像フォルダ → Markdown・複数 Markdown フォルダ結合（アプリ内に「使い方・設定ガイド」タブあり）
 - `xls_to_xlsx.ps1`: `.xls` を `.xlsx` に変換し、元のフォルダ構成を保ったまま別フォルダへ保存（GUI／コマンドライン）
 - `text_splitter.ps1`: テキストを行数・ファイルサイズ・分割数で分割し、読み込み時の文字コードを自動判定。出力の改行コード（CRLF / LF / 元のまま）と文字コード（UTF-8 BOMあり / BOMなし / 元のまま）を選択（GUI／コマンドライン）
+- `live_captions_logger.ps1`: Windows 11 のライブキャプションの字幕を読み取り、時刻付きでテキストファイルに保存（GUI／コマンドライン）
 - `excel_to_csv_light.ps1`: Excel (`.xlsx` / `.xlsm`) から、罫線・条件付き書式などを除き、セルの値・数式・取り消し線・文字色・背景色・太字だけを軽量CSVへ出力（Excel不要・GUI／コマンドライン）
 
 ## 配布 ZIP
-- `../doc_tools_utf8.zip`: 上記 10 本を UTF-8（BOM 付き）`.ps1.txt` としてまとめたアーカイブです。
+- `../doc_tools_utf8.zip`: 上記 11 本を UTF-8（BOM 付き）`.ps1.txt` としてまとめたアーカイブです。
 
 ## 外部ツールの入手先（whisper.cpp / ffmpeg / mermaid-cli）
 
@@ -125,3 +126,42 @@ Excel (`.xlsx` / `.xlsm`) を OpenXML から直接読み、罫線・斜体・条
 - **出力**: 改行コードは CRLF（既定）/ LF / 元のまま維持。文字コードは UTF-8 BOMあり（既定）/ UTF-8 BOMなし / 元のまま維持。「Windows標準」「Linux / .sh向け」のプリセットボタンがあります。
 - **出力ファイル名**: `<元ファイル名>_part001.<拡張子>`。
 - **コマンドライン**: `powershell -ExecutionPolicy Bypass -File .\text_splitter.ps1 -Headless -InputPath "C:\in\a.txt" -OutputDir "C:\out" -SplitMode lines -LinesPerFile 1000`
+
+## ライブキャプション記録（`live_captions_logger.ps1`）
+
+Windows 11 のライブキャプション（Win+Ctrl+L）に表示される字幕を、UI オートメーションで読み取り、いつどんな話題になったかが分かるように時刻付きで保存します。ライブキャプションが起動していなければ、記録の開始時に起動します。
+
+- **GUI**: 引数なしで起動し、ライブキャプションの言語を確認してから「開始」を押します。「停止」を押すか、画面またはライブキャプションを閉じると記録を終了します。
+  ```powershell
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File .\live_captions_logger.ps1
+  ```
+- **保存先**: 既定ではスクリプトと同じフォルダの `captions\` に、開始ごとに `captions_<yyyyMMdd_HHmmss>.txt` を作成します。文字コードは UTF-8（BOM なし）、改行コードは CRLF です。
+- **開始前の字幕**: 時刻付きで記録する場合、記録開始時にすでに表示されていた字幕（最後の行を除く）は `# 開始前に表示されていた字幕` の下に時刻なしで書き、`# ここから記録` で区切ります。
+- **時刻**: 各行の先頭に、その行が画面に初めて表示された時刻を `[HH:mm:ss]` の形式で付けます（既定はオン。画面の「各行に時刻を付ける」で切り替え）。日付が変わると `# 日付: yyyy-MM-dd` を書き加えます。
+- **最後の行の保存**: 最後の行が既定の 3 秒間変わらなければ、その時点で保存します。秒数は画面の「保存までの静止 (秒)」または `-SettleSeconds` で 1〜3600 秒に変更できます。保存後に続きが追加された場合は、追加された分を新しい行として保存します。停止時にも未保存の字幕を書き込みます。
+- **設定**: 画面の「設定を保存」で、出力フォルダ・読み取り間隔・時刻の有無・保存までの秒数を、スクリプトと同じフォルダの `live_captions_logger.config.json` に保存します。
+- **コマンドライン**: 画面を出さずに記録します。Ctrl+C で終了します。
+  ```powershell
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\live_captions_logger.ps1 -NoGui -OutFile "C:\out\captions.txt" -SettleSeconds 3
+  ```
+- **オプション**:
+  - `-NoGui`: 画面を出さずにすぐ記録を始めます。
+  - `-OutFile <パス>`: 保存先のファイルを指定します。既存のファイルには追記します（GUI では最初の記録に使用）。
+  - `-NoTimestamp`: 字幕の各行に時刻を付けずに保存します。
+  - `-SettleSeconds <秒>`: 最後の行が変わらなくなってから保存するまでの秒数（1〜3600、既定 3）。
+  - `-IntervalMs <ミリ秒>`: 字幕を読み取る間隔（100〜3600000、既定 500）。
+  - `-NoStart`: ライブキャプションを自動で起動しません。起動していない場合はエラーになります。
+- **注意**: マイクの音声と PC の音声を字幕ごとに区別することはできません。音声の取り込み範囲はライブキャプション側の設定で変更してください。
+
+保存例:
+
+```text
+# ライブキャプション記録 開始 2027-01-01 23:59:50
+# 開始前に表示されていた字幕
+開始前から表示されていた字幕
+# ここから記録
+[23:59:52] 最初の話題
+# 日付: 2027-01-02
+[00:00:03] 次の話題
+# 終了 2027-01-02 00:01:00
+```
